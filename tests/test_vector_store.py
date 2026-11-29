@@ -403,3 +403,26 @@ async def test_the_reader_reads_only_the_index_it_was_given() -> None:
     await reader.read_points()
 
     assert {call["indexName"] for call in client.calls} == {INDEX}
+
+
+@pytest.mark.asyncio
+async def test_reader_keeps_a_centroids_related_topic_keys() -> None:
+    linked = {**centroid_metadata("Safecracking"), "related_centroid_keys": ["c-2"]}
+    reader, _ = make_reader(
+        [[record("c-1", linked), record("c-2", centroid_metadata("Samba", cluster_id=1))]]
+    )
+
+    points = await reader.read_points()
+
+    assert [(p.id, p.related_keys) for p in points] == [("c-1", ("c-2",)), ("c-2", ())]
+
+
+@pytest.mark.asyncio
+async def test_reader_ignores_related_keys_that_are_not_a_list_of_strings() -> None:
+    bad = {**centroid_metadata("Safecracking"), "related_centroid_keys": "c-2"}
+    mixed = {**centroid_metadata("Samba", cluster_id=1), "related_centroid_keys": ["c-1", 7]}
+    reader, _ = make_reader([[record("c-1", bad), record("c-2", mixed)]])
+
+    points = await reader.read_points()
+
+    assert [(p.id, p.related_keys) for p in points] == [("c-1", ()), ("c-2", ("c-1",))]

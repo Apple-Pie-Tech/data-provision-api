@@ -44,11 +44,26 @@ def assemble_universe_graph(points: list[VectorPoint]) -> UniverseResponse:
                 continue
             edges.append(UniverseEdge(source_id=point.id, target_id=central_id))
 
-    for index, source_id in enumerate(central_ids):
-        for target_id in central_ids[index + 1 :]:
-            edges.append(UniverseEdge(source_id=source_id, target_id=target_id))
+    edges.extend(_topic_links(points, set(central_ids)))
 
     return UniverseResponse(points=response_points, edges=edges)
+
+
+def _topic_links(points: list[VectorPoint], central_ids: set[str]) -> list[UniverseEdge]:
+    """Each centroid's links to its nearest topics (ADR-0008), once per pair.
+
+    A link counts only when both ends are centres in this response: a key the
+    owner check dropped, or a stale centroid already deleted, is not drawn.
+    Replaces linking every centre to every other, which carried no information.
+    """
+    pairs: set[tuple[str, str]] = set()
+    for point in points:
+        if point.id not in central_ids:
+            continue
+        for key in point.related_keys:
+            if key != point.id and key in central_ids:
+                pairs.add((min(point.id, key), max(point.id, key)))
+    return [UniverseEdge(source_id=source, target_id=target) for source, target in sorted(pairs)]
 
 
 __all__ = ["assemble_universe_graph"]
