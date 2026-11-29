@@ -32,7 +32,13 @@ class S3VectorsListClient(Protocol):
 
 
 class S3VectorsPointReader:
-    """Reads the universe graph's points out of an S3 Vectors index.
+    """Reads one user's points out of their own S3 Vectors index (ADR-0003).
+
+    The index is named by app/user_index.py from the verified caller, and
+    `owner_user_id` is that same caller: any record whose `user_id` is missing
+    or different is dropped (fail closed), so a naming bug cannot surface
+    another user's memories. A missing index is a user who has not recorded
+    anything yet, and reads as an empty map.
 
     Only metadata is requested: this service never needs the vectors
     themselves, and they are by far the largest part of a response.
@@ -44,12 +50,14 @@ class S3VectorsPointReader:
         vector_bucket: str,
         index_name: str,
         *,
+        owner_user_id: str,
         page_size: int = 500,
         max_chunks: int | None = None,
     ) -> None:
         self._client = client
         self._vector_bucket = vector_bucket
         self._index_name = index_name
+        self._owner_user_id = owner_user_id
         self._page_size = min(page_size, MAX_VECTORS_PER_LIST)
         self._max_chunks = max_chunks
 
@@ -68,11 +76,16 @@ class S3VectorsPointReader:
             if next_token:
                 kwargs["nextToken"] = next_token
 
-            page = await asyncio.to_thread(self._client.list_vectors, **kwargs)
+            try:
+                page = await asyncio.to_thread(self._client.list_vectors, **kwargs)
+            except Exception as exc:
+                if _error_code(exc) == "NotFoundException":
+                    return []
+                raise
 
             for record in page.get("vectors") or []:
                 point = self._normalize_record(record)
-                if point is not None:
+                if point is not None and point.user_id == self._owner_user_id:
                     points.append(point)
 
             next_token = page.get("nextToken")
@@ -158,6 +171,18 @@ class S3VectorsPointReader:
 
         text = str(value).strip()
         return text or None
+
+
+def _error_code(exc: BaseException) -> str | None:
+    """botocore's error code, read by shape so a test double can raise one too."""
+    response = getattr(exc, "response", None)
+    if not isinstance(response, Mapping):
+        return None
+    error = response.get("Error")
+    if not isinstance(error, Mapping):
+        return None
+    code = error.get("Code")
+    return code if isinstance(code, str) else None
 
 
 __all__ = [

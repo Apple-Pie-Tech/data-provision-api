@@ -111,6 +111,10 @@ class FakeTable:
             item.pop(names[alias], None)
 
 
+OWNER = "3f1c2a9e-6b7d-4e1a-9c2f-0d5e8b7a6c41"
+OTHER_USER = "0b6f3e1d-2c4a-4f5b-8e9d-7a1c3b5d9e20"
+
+
 def make_repository() -> tuple[PodcastRepository, FakeTable]:
     table = FakeTable()
     return PodcastRepository(table), table
@@ -135,7 +139,7 @@ def test_podcast_repository_lifecycle() -> None:
     repository, table = make_repository()
 
     repository.init_db()
-    created = repository.create("product-updates")
+    created = repository.create("product-updates", user_id=OWNER)
 
     assert created.status == "pending"
     assert created.label == "product-updates"
@@ -163,7 +167,7 @@ def test_podcast_repository_lifecycle() -> None:
     )
     assert table.items[created.id]["completed_at"]
 
-    listed = repository.list()
+    listed = repository.list_for_user(OWNER)
     assert listed == [
         PodcastListItem(
             id=completed.id,
@@ -179,7 +183,7 @@ def test_podcast_repository_lifecycle() -> None:
 
 def test_the_script_is_stored_as_json_and_read_back() -> None:
     repository, table = make_repository()
-    created = repository.create("product-updates")
+    created = repository.create("product-updates", user_id=OWNER)
     repository.mark_running(created.id)
     script = PodcastScript.model_validate(
         {"parts": [{"speaker": "host_a", "text": "Welcome back."}]}
@@ -196,7 +200,7 @@ def test_the_script_is_stored_as_json_and_read_back() -> None:
 def test_a_null_url_is_absent_rather_than_stored_as_null() -> None:
     """DynamoDB has a NULL type, but an absent attribute is the cheaper encoding."""
     repository, table = make_repository()
-    created = repository.create("product-updates")
+    created = repository.create("product-updates", user_id=OWNER)
     repository.mark_running(created.id)
 
     repository.mark_completed(
@@ -210,7 +214,7 @@ def test_a_null_url_is_absent_rather_than_stored_as_null() -> None:
 
 def test_podcast_repository_marks_failed() -> None:
     repository, table = make_repository()
-    created = repository.create("episode-zero")
+    created = repository.create("episode-zero", user_id=OWNER)
     repository.mark_running(created.id)
 
     failed = repository.mark_failed(created.id, error="no chunks found")
@@ -224,7 +228,7 @@ def test_podcast_repository_marks_failed() -> None:
 def test_podcast_repository_marks_failed_before_the_job_ever_started() -> None:
     """A job that dies while wiring its dependencies must not stay pending (E35)."""
     repository, _ = make_repository()
-    created = repository.create("episode-setup-failure")
+    created = repository.create("episode-setup-failure", user_id=OWNER)
 
     failed = repository.mark_failed(created.id, error="missing credentials")
 
@@ -235,7 +239,7 @@ def test_podcast_repository_marks_failed_before_the_job_ever_started() -> None:
 def test_completing_a_retried_podcast_clears_the_previous_error() -> None:
     """Otherwise a completed podcast carries the error from its failed attempt."""
     repository, table = make_repository()
-    created = repository.create("episode-retry")
+    created = repository.create("episode-retry", user_id=OWNER)
     repository.mark_failed(created.id, error="transient Bedrock failure")
     # Reset to running the way a retry would, bypassing the state machine.
     table.items[created.id]["status"] = "running"
@@ -250,7 +254,7 @@ def test_completing_a_retried_podcast_clears_the_previous_error() -> None:
 
 def test_podcast_repository_enforces_state_machine() -> None:
     repository, _ = make_repository()
-    created = repository.create("episode-one")
+    created = repository.create("episode-one", user_id=OWNER)
 
     with pytest.raises(ValueError):
         repository.mark_completed(
@@ -271,7 +275,7 @@ def test_the_state_machine_is_enforced_by_the_condition_not_a_prior_read() -> No
     transition is rejected by DynamoDB rather than by a racing read.
     """
     repository, table = make_repository()
-    created = repository.create("episode-one")
+    created = repository.create("episode-one", user_id=OWNER)
     repository.mark_running(created.id)
     table.update_calls.clear()
 
@@ -301,19 +305,19 @@ def test_podcast_repository_get_by_id_returns_none_for_missing_row() -> None:
 def test_list_returns_newest_first() -> None:
     """A Scan is unordered, so the created_at ordering is restored in the service."""
     repository, table = make_repository()
-    first = repository.create("oldest")
-    second = repository.create("newest")
+    first = repository.create("oldest", user_id=OWNER)
+    second = repository.create("newest", user_id=OWNER)
     table.items[first.id]["created_at"] = "2026-01-01T00:00:00+00:00"
     table.items[second.id]["created_at"] = "2026-06-01T00:00:00+00:00"
 
-    assert [item.label for item in repository.list()] == ["newest", "oldest"]
+    assert [item.label for item in repository.list_for_user(OWNER)] == ["newest", "oldest"]
 
 
 def test_list_follows_scan_pagination() -> None:
     """A Scan returns one page at a time; dropping LastEvaluatedKey loses rows."""
     repository, table = make_repository()
-    repository.create("one")
-    repository.create("two")
+    repository.create("one", user_id=OWNER)
+    repository.create("two", user_id=OWNER)
     pages = [
         {"Items": list(table.items.values())[:1], "LastEvaluatedKey": {"id": "cursor"}},
         {"Items": list(table.items.values())[1:]},
@@ -326,7 +330,7 @@ def test_list_follows_scan_pagination() -> None:
 
     table.scan = paged_scan  # type: ignore[method-assign]
 
-    assert len(repository.list()) == 2
+    assert len(repository.list_for_user(OWNER)) == 2
     assert len(calls) == 2
     assert calls[1]["ExclusiveStartKey"] == {"id": "cursor"}
 
@@ -339,9 +343,9 @@ def test_list_projects_reserved_attribute_names_through_aliases() -> None:
     directly.
     """
     repository, table = make_repository()
-    repository.create("one")
+    repository.create("one", user_id=OWNER)
 
-    repository.list()
+    repository.list_for_user(OWNER)
 
     kwargs = table.scan_kwargs[0]
     projection = kwargs["ProjectionExpression"]
@@ -371,3 +375,39 @@ def test_podcast_repository_close_closes_owned_table_once(
     repository.close()
 
     assert table.close_calls == 1
+
+
+def test_a_podcast_records_its_owner() -> None:
+    repository, table = make_repository()
+
+    created = repository.create("episode", user_id=OWNER)
+
+    assert table.items[created.id]["user_id"] == OWNER
+
+
+def test_list_for_user_returns_only_that_users_podcasts() -> None:
+    """The Scan filters by owner, and rows without one are dropped (fail closed)."""
+    repository, table = make_repository()
+    mine = repository.create("mine", user_id=OWNER)
+    repository.create("theirs", user_id=OTHER_USER)
+    orphan = repository.create("orphan", user_id=OWNER)
+    del table.items[orphan.id]["user_id"]
+
+    listed = repository.list_for_user(OWNER)
+
+    assert [item.id for item in listed] == [mine.id]
+    kwargs = table.scan_kwargs[0]
+    assert kwargs["FilterExpression"] == "#user_id = :user_id"
+    assert kwargs["ExpressionAttributeValues"] == {":user_id": OWNER}
+
+
+def test_get_for_user_hides_another_users_podcast() -> None:
+    repository, table = make_repository()
+    theirs = repository.create("theirs", user_id=OTHER_USER)
+    orphan = repository.create("orphan", user_id=OWNER)
+    del table.items[orphan.id]["user_id"]
+
+    assert repository.get_for_user(theirs.id, OTHER_USER) is not None
+    assert repository.get_for_user(theirs.id, OWNER) is None
+    assert repository.get_for_user(orphan.id, OWNER) is None
+    assert repository.get_for_user("missing", OWNER) is None

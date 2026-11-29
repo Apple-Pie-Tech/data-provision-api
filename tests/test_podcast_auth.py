@@ -6,9 +6,8 @@ drift.
 
 POST /podcasts is gated because it is the endpoint that spends money: one
 Bedrock call plus several Polly calls plus S3 writes per request. The read
-endpoints are deliberately not gated, matching data-ingestion, where the same
-check guards POST /ingest and nothing else -- there are tests below pinning
-both halves of that decision so neither changes silently.
+endpoints need no key: they are gated by the user's token instead (ADR-0002,
+test_podcast_supabase_auth.py).
 """
 
 from __future__ import annotations
@@ -32,6 +31,7 @@ API_KEY = "test-provision-key"
 class FakeRepository:
     def __init__(self) -> None:
         self.created: list[str] = []
+        self.owners: list[str] = []
 
     def init_db(self) -> None:
         return None
@@ -39,14 +39,15 @@ class FakeRepository:
     def close(self) -> None:
         return None
 
-    def create(self, label: str) -> PodcastDetail:
+    def create(self, label: str, *, user_id: str) -> PodcastDetail:
         self.created.append(label)
+        self.owners.append(user_id)
         return PodcastDetail(id="podcast-1", label=label, status="pending")
 
-    def list(self) -> list[PodcastDetail]:
+    def list_for_user(self, user_id: str) -> list[PodcastDetail]:
         return []
 
-    def get_by_id(self, podcast_id: str) -> PodcastDetail | None:
+    def get_for_user(self, podcast_id: str, user_id: str) -> PodcastDetail | None:
         return None
 
 
@@ -68,7 +69,7 @@ def repository(monkeypatch: pytest.MonkeyPatch) -> FakeRepository:
     # clients and then call Bedrock and Polly.
     scheduled: list[str] = []
 
-    async def fake_generation(podcast_id: str, settings: Settings) -> None:
+    async def fake_generation(podcast_id: str, settings: Settings, user_id: str) -> None:
         scheduled.append(podcast_id)
 
     monkeypatch.setattr("app.main.run_podcast_generation_from_settings", fake_generation)
@@ -189,12 +190,11 @@ def test_create_app_does_not_warn_when_the_key_is_set(caplog) -> None:
     assert "PROVISION_API_KEY is not set" not in caplog.text
 
 
-def test_the_read_endpoints_stay_open(repository: FakeRepository) -> None:
-    """Deliberate, and pinned so it is a decision rather than an oversight.
+def test_the_read_endpoints_need_no_api_key(repository: FakeRepository) -> None:
+    """The key gates spending, not reading; reads are gated by the user's token.
 
-    Gating reads would need the UI to send the key on every request; the money
-    is spent by the write path. infrastructure/aws/README.md records that these
-    remain public.
+    This file's route tests run signed in (tests/conftest.py); the token gate on
+    reads is pinned in test_podcast_supabase_auth.py.
     """
     _with_key(API_KEY)
     client = TestClient(app)

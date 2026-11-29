@@ -5,9 +5,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import boto3
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.auth import NO_STORE_HEADERS, Identity, identity_from  # pyright: ignore[reportMissingImports]
 from app.config import Settings, get_settings
 from app.podcast_clients import (  # pyright: ignore[reportMissingImports]
     DEFAULT_AUDIO_VOICE,
@@ -40,6 +41,7 @@ from app.supabase_jwt import (  # pyright: ignore[reportMissingImports]
     SupabaseJwtVerifier,
 )
 from app.universe import assemble_universe_graph  # pyright: ignore[reportMissingImports]
+from app.user_index import index_name  # pyright: ignore[reportMissingImports]
 from app.url_signing import (  # pyright: ignore[reportMissingImports]
     S3PresignedUrlSigner,
     sign_podcast_urls,
@@ -47,6 +49,7 @@ from app.url_signing import (  # pyright: ignore[reportMissingImports]
 )
 from app.vector_store import (  # pyright: ignore[reportMissingImports]
     S3VectorsPointReader,
+    VectorPoint,
 )
 
 
@@ -69,8 +72,7 @@ async def require_provision_api_key(
 
     Applied to POST /podcasts, which is the endpoint that costs money: each call
     makes a Bedrock call, several Polly calls and S3 writes. The read endpoints
-    are deliberately left open, matching data-ingestion, where the same check
-    guards POST /ingest and nothing else.
+    need no key; they, and this route, are gated by ``require_identity``.
 
     When ``PROVISION_API_KEY`` is unset or blank the check is **skipped**, not
     failed, for the same reason as in data-ingestion: failing closed would leave
@@ -78,7 +80,8 @@ async def require_provision_api_key(
     development is the path this service has to keep working. ``create_app``
     logs a warning so an unprotected deployment is not silent.
 
-    This is a deterrent, not authentication. The UI holds the key in an
+    This is a deterrent, not authentication; ``require_identity`` is the
+    authentication. The UI holds the key in an
     EXPO_PUBLIC_* variable, which is inlined into the public bundle, so it stops
     drive-by abuse of a discovered function URL rather than a determined caller.
 
@@ -137,14 +140,9 @@ async def get_supabase_identity(
 ) -> SupabaseIdentity | None:
     """Verify the `Authorization: Bearer <supabase access token>` header.
 
-    Applied to POST /podcasts, the endpoint that spends money: one Bedrock call,
-    several Polly calls and S3 writes per request. The read endpoints stay open
-    -- see README.md, "What is not protected", and the test that pins it.
-
-    Returns None when ``SUPABASE_URL`` is unset, the same "unset means skip"
-    convention as ``require_provision_api_key`` and for the same reason: local
-    development has to keep working, and it lets this code deploy before the
-    variable is set. ``create_app`` warns in that case.
+    Returns None when ``SUPABASE_URL`` is unset. Every route that returns or
+    creates a user's data goes through ``require_identity`` below, which turns
+    that None into a 401: there is no unauthenticated path to anyone's data.
 
     Once it *is* set there is no path back to unauthenticated. A JWKS endpoint
     that cannot be reached is a 503, never a 401 and never a 200: blaming the
@@ -174,6 +172,13 @@ async def get_supabase_identity(
             detail="unauthorized",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+
+async def require_identity(
+    verified: SupabaseIdentity | None = Depends(get_supabase_identity),
+) -> Identity:
+    """The caller every user-data route is scoped to; 401 on any doubt (ADR-0002)."""
+    return identity_from(verified)
 
 
 def _parse_cors_allow_origins(raw_value: str) -> list[str]:
@@ -206,8 +211,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # JavaScript bundle. This is the difference between a deterrent and
         # authentication.
         logger.warning(
-            "SUPABASE_URL is not set; POST /podcasts accepts requests with no "
-            "verified user"
+            "SUPABASE_URL is not set; every user-data route answers 401, because "
+            "no caller can be verified"
         )
 
     return application
@@ -282,25 +287,28 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def build_point_reader(settings: Settings) -> S3VectorsPointReader:
+def build_point_reader(settings: Settings, user_id: str) -> S3VectorsPointReader:
+    """A reader for one user's own index, which drops anything they don't own."""
     return S3VectorsPointReader(
         boto3.client("s3vectors", region_name=settings.aws_region),
         settings.s3_vector_bucket or "",
-        settings.s3_vector_index,
+        index_name(user_id),
+        owner_user_id=user_id,
         page_size=settings.vector_list_batch_size,
     )
 
 
 def get_point_reader(
+    identity: Identity = Depends(require_identity),
     settings: Settings = Depends(get_settings),
 ) -> S3VectorsPointReader:
-    """Build a reader for this request.
+    """Build a reader for the caller's index, for this request.
 
     No teardown: botocore holds a connection pool rather than an event-loop
     bound session, so there is nothing to await closed the way the async Qdrant
     client needed.
     """
-    return build_point_reader(settings)
+    return build_point_reader(settings, identity.user_id)
 
 
 def get_podcast_repository() -> Iterator[PodcastRepository]:
@@ -347,12 +355,14 @@ async def run_podcast_generation(
 async def run_podcast_generation_from_settings(
     podcast_id: str,
     settings: Settings,
+    user_id: str,
 ) -> None:
+    """Generate a podcast from its owner's chunks only: the reader is theirs."""
     repository: PodcastRepository | None = None
     try:
         repository = PodcastRepository()
         repository.init_db()
-        point_reader = build_point_reader(settings)
+        point_reader = build_point_reader(settings, user_id)
         generation = build_podcast_generation_dependencies(
             settings=settings,
             point_reader=point_reader,
@@ -370,11 +380,30 @@ async def run_podcast_generation_from_settings(
             repository.close()
 
 
+def _owned(points: list[VectorPoint], identity: Identity) -> list[VectorPoint]:
+    """Fail closed: keep only points stamped with the caller's user id.
+
+    The reader already reads only the caller's index and filters the same way;
+    this second check is cheap, and it is what stands between a bug in either
+    and another user's audio links.
+    """
+    return [point for point in points if point.user_id == identity.user_id]
+
+
+def _not_found() -> HTTPException:
+    # Identical for "no such podcast" and "someone else's podcast", so an id
+    # reveals nothing about whether it exists.
+    return HTTPException(status_code=404, detail="podcast not found", headers=NO_STORE_HEADERS)
+
+
 @app.get("/universe", response_model=UniverseResponse)
 async def get_universe(
+    response: Response,
+    identity: Identity = Depends(require_identity),
     point_reader: S3VectorsPointReader = Depends(get_point_reader),
     signer: S3PresignedUrlSigner = Depends(get_url_signer),
 ) -> UniverseResponse:
+    response.headers.update(NO_STORE_HEADERS)
     try:
         points = await point_reader.read_points()
     except Exception as exc:
@@ -383,31 +412,38 @@ async def get_universe(
         # the only signal was the status code. `from exc` preserves the chain
         # for a local traceback but writes nothing to the log in Lambda.
         logger.exception("reading the vector store for /universe failed")
-        raise HTTPException(status_code=503, detail="vector store unavailable") from exc
-    return sign_universe_audio_urls(assemble_universe_graph(points), signer)
+        raise HTTPException(
+            status_code=503, detail="vector store unavailable", headers=NO_STORE_HEADERS
+        ) from exc
+    # Signed only after the ownership filter: a presigned URL is the secret.
+    return sign_universe_audio_urls(assemble_universe_graph(_owned(points, identity)), signer)
 
 
 @app.post(
     "/podcasts",
     response_model=PodcastDetail,
     status_code=202,
-    # Both gates listed here, so an unauthenticated caller is refused before
-    # the body is parsed and long before any billable work starts.
-    dependencies=[Depends(require_provision_api_key), Depends(get_supabase_identity)],
+    # The API key is listed here so a caller without it is refused before the
+    # body is parsed; require_identity runs before any billable work too.
+    dependencies=[Depends(require_provision_api_key)],
 )
 async def create_podcast(
     payload: PodcastCreateRequest,
     background_tasks: BackgroundTasks,
+    response: Response,
+    identity: Identity = Depends(require_identity),
     repository: PodcastRepository = Depends(get_podcast_repository),
     generation: PodcastGenerationDependencies | None = Depends(get_podcast_generation_dependencies),
     settings: Settings = Depends(get_settings),
 ) -> PodcastDetail:
-    podcast = repository.create(payload.label)
+    response.headers.update(NO_STORE_HEADERS)
+    podcast = repository.create(payload.label, user_id=identity.user_id)
     if generation is None:
         background_tasks.add_task(
             run_podcast_generation_from_settings,
             podcast.id,
             settings,
+            identity.user_id,
         )
     else:
         background_tasks.add_task(
@@ -422,21 +458,31 @@ async def create_podcast(
 
 @app.get("/podcasts", response_model=list[PodcastListItem])
 async def list_podcasts(
+    response: Response,
+    identity: Identity = Depends(require_identity),
     repository: PodcastRepository = Depends(get_podcast_repository),
     signer: S3PresignedUrlSigner = Depends(get_url_signer),
 ) -> list[PodcastListItem]:
-    return [sign_podcast_urls(podcast, signer) for podcast in repository.list()]
+    response.headers.update(NO_STORE_HEADERS)
+    return [
+        sign_podcast_urls(podcast, signer)
+        for podcast in repository.list_for_user(identity.user_id)
+    ]
 
 
 @app.get("/podcasts/{podcast_id}", response_model=PodcastDetail)
 async def get_podcast(
     podcast_id: str,
+    response: Response,
+    identity: Identity = Depends(require_identity),
     repository: PodcastRepository = Depends(get_podcast_repository),
     signer: S3PresignedUrlSigner = Depends(get_url_signer),
 ) -> PodcastDetail:
-    podcast = repository.get_by_id(podcast_id)
+    response.headers.update(NO_STORE_HEADERS)
+    podcast = repository.get_for_user(podcast_id, identity.user_id)
     if podcast is None:
-        raise HTTPException(status_code=404, detail="podcast not found")
+        raise _not_found()
+    # Signed only after the ownership check above.
     return sign_podcast_urls(podcast, signer)
 
 
@@ -452,6 +498,7 @@ __all__ = [
     "get_podcast_generation_dependencies",
     "get_podcast_repository",
     "get_settings",
+    "require_identity",
     "record_bootstrap_failure",
     "run_podcast_generation",
     "run_podcast_generation_from_settings",
