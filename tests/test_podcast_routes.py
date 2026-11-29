@@ -23,6 +23,7 @@ from app.podcast_schemas import PodcastDetail, PodcastScript, PodcastScriptLine
 from app.url_signing import S3PresignedUrlSigner  # pyright: ignore[reportMissingImports]
 from app.universe import assemble_universe_graph  # pyright: ignore[reportMissingImports]
 from app.vector_store import VectorPoint  # pyright: ignore[reportMissingImports]
+from tests.conftest import OTHER_USER, OWNER
 
 
 class FakePointReader:
@@ -89,21 +90,32 @@ class FakeGenerationDependencies:
 class FakePodcastRepository:
     def __init__(self) -> None:
         self.rows: dict[str, PodcastDetail] = {}
+        self.owners: dict[str, str] = {}
         self.created_order: list[str] = []
         self._next_id = 1
 
-    def create(self, label: str) -> PodcastDetail:
+    def create(self, label: str, *, user_id: str) -> PodcastDetail:
         podcast_id = f"podcast-{self._next_id}"
         self._next_id += 1
         podcast = PodcastDetail(id=podcast_id, label=label, status="pending")
         self.rows[podcast_id] = podcast
+        self.owners[podcast_id] = user_id
         self.created_order.append(podcast_id)
         return podcast
 
-    def list(self) -> list[PodcastDetail]:
-        return [self._as_list_item(self.rows[podcast_id]) for podcast_id in reversed(self.created_order)]
+    def list_for_user(self, user_id: str) -> list[PodcastDetail]:
+        return [
+            self._as_list_item(self.rows[podcast_id])
+            for podcast_id in reversed(self.created_order)
+            if self.owners[podcast_id] == user_id
+        ]
 
     def get_by_id(self, podcast_id: str) -> PodcastDetail | None:
+        return self.rows.get(podcast_id)
+
+    def get_for_user(self, podcast_id: str, user_id: str) -> PodcastDetail | None:
+        if self.owners.get(podcast_id) != user_id:
+            return None
         return self.rows.get(podcast_id)
 
     def mark_running(self, podcast_id: str) -> PodcastDetail:
@@ -175,10 +187,10 @@ def _build_fakes() -> tuple[FakePodcastRepository, FakeGenerationDependencies]:
     reader = FakePointReader(
         {
             "product-updates": [
-                VectorPoint(id="1", label="product-updates", text="first chunk"),
-                VectorPoint(id="2", label="product-updates", text="second chunk"),
+                VectorPoint(id="1", user_id=OWNER, label="product-updates", text="first chunk"),
+                VectorPoint(id="2", user_id=OWNER, label="product-updates", text="second chunk"),
             ],
-            "ops": [VectorPoint(id="3", label="ops", text="ops chunk")],
+            "ops": [VectorPoint(id="3", user_id=OWNER, label="ops", text="ops chunk")],
         }
     )
     generation = FakeGenerationDependencies(
@@ -201,8 +213,8 @@ def _build_fakes() -> tuple[FakePodcastRepository, FakeGenerationDependencies]:
 def test_health_and_universe_endpoints_still_work() -> None:
     reader = FakePointReader(
         {
-            "Alpha": [VectorPoint(id="alpha-central", label="Alpha", is_central=True)],
-            "Beta": [VectorPoint(id="beta-member", label="Beta", is_central=False)],
+            "Alpha": [VectorPoint(id="alpha-central", user_id=OWNER, label="Alpha", is_central=True)],
+            "Beta": [VectorPoint(id="beta-member", user_id=OWNER, label="Beta", is_central=False)],
         }
     )
     _override_point_reader(reader)
@@ -323,8 +335,8 @@ def test_list_podcasts_closes_real_repository_dependency(monkeypatch: pytest.Mon
         def init_db(self) -> None:
             calls.append("repository.init_db")
 
-        def list(self) -> list[PodcastDetail]:
-            calls.append("repository.list")
+        def list_for_user(self, user_id: str) -> list[PodcastDetail]:
+            calls.append(f"repository.list_for_user:{user_id}")
             return []
 
         def close(self) -> None:
@@ -341,7 +353,7 @@ def test_list_podcasts_closes_real_repository_dependency(monkeypatch: pytest.Mon
         assert calls == [
             "repository.__init__",
             "repository.init_db",
-            "repository.list",
+            f"repository.list_for_user:{OWNER}",
             "repository.close",
         ]
     finally:
@@ -364,8 +376,8 @@ def test_create_podcast_bootstraps_and_closes_separate_request_and_background_re
         def init_db(self) -> None:
             calls.append(f"{self.name}.init_db")
 
-        def create(self, label: str) -> PodcastDetail:
-            calls.append(f"{self.name}.create:{label}")
+        def create(self, label: str, *, user_id: str) -> PodcastDetail:
+            calls.append(f"{self.name}.create:{label}:{user_id}")
             podcast = PodcastDetail(id="podcast-real", label=label, status="pending")
             captured["podcast"] = podcast
             return podcast
@@ -373,12 +385,12 @@ def test_create_podcast_bootstraps_and_closes_separate_request_and_background_re
         def close(self) -> None:
             calls.append(f"{self.name}.close")
 
-    def fake_point_reader(settings: Settings) -> str:
-        calls.append(f"point_reader:{settings.s3_vector_index}")
+    def fake_point_reader(settings: Settings, user_id: str) -> str:
+        calls.append(f"point_reader:{settings.s3_vector_bucket}:{user_id}")
         return "point-reader"
 
     def fake_build_generation(*, settings: Settings, point_reader: str) -> str:
-        calls.append(f"build_generation:{point_reader}:{settings.s3_vector_index}")
+        calls.append(f"build_generation:{point_reader}:{settings.s3_vector_bucket}")
         return "generation-deps"
 
     async def fake_run_generation(
@@ -399,7 +411,6 @@ def test_create_podcast_bootstraps_and_closes_separate_request_and_background_re
 
     app.dependency_overrides[get_settings] = lambda: Settings(
         s3_vector_bucket="applepie-vectors",
-        s3_vector_index="data_provision_points",
     )
     client = TestClient(app)
 
@@ -433,11 +444,12 @@ def test_create_podcast_bootstraps_and_closes_separate_request_and_background_re
         assert calls == [
             "repository-1.__init__",
             "repository-1.init_db",
-            "repository-1.create:product-updates",
+            f"repository-1.create:product-updates:{OWNER}",
             "repository-2.__init__",
             "repository-2.init_db",
-            "point_reader:data_provision_points",
-            "build_generation:point-reader:data_provision_points",
+            # Generation reads the owner's index only.
+            f"point_reader:applepie-vectors:{OWNER}",
+            "build_generation:point-reader:applepie-vectors",
             "run_generation:podcast-real",
             "repository-2.close",
             "repository-1.close",
@@ -481,12 +493,13 @@ async def test_background_generation_records_a_dependency_construction_failure(
         raise RuntimeError("Missing credentials")
 
     monkeypatch.setattr("app.main.PodcastRepository", TrackingRepository)
-    monkeypatch.setattr("app.main.build_point_reader", lambda settings: "point-reader")
+    monkeypatch.setattr("app.main.build_point_reader", lambda settings, user_id: "point-reader")
     monkeypatch.setattr("app.main.build_podcast_generation_dependencies", exploding_build)
 
     await run_podcast_generation_from_settings(
         "podcast-1",
         Settings(),
+        OWNER,
     )
 
     assert rows["podcast-1"].status == "failed"
@@ -527,7 +540,7 @@ def test_podcast_read_routes_sign_stored_blob_urls() -> None:
     """E52: the row keeps the unsigned S3 URL; the response carries a presigned one."""
 
     repository = FakePodcastRepository()
-    created = repository.create("product-updates")
+    created = repository.create("product-updates", user_id=OWNER)
     repository.rows[created.id] = created.model_copy(
         update={
             "status": "completed",
@@ -565,8 +578,8 @@ def test_universe_route_signs_point_audio_urls() -> None:
     reader = FakePointReader(
         {
             "Alpha": [
-                VectorPoint(id="alpha-central", label="Alpha", is_central=True, audio_url=stored_audio),
-                VectorPoint(id="alpha-text", label="Alpha"),
+                VectorPoint(id="alpha-central", user_id=OWNER, label="Alpha", is_central=True, audio_url=stored_audio),
+                VectorPoint(id="alpha-text", user_id=OWNER, label="Alpha"),
             ]
         }
     )
@@ -580,5 +593,67 @@ def test_universe_route_signs_point_audio_urls() -> None:
         assert points["alpha-central"]["audio_url"].startswith(f"{stored_audio}?")
         assert "X-Amz-Signature=deadbeef" in points["alpha-central"]["audio_url"]
         assert points["alpha-text"]["audio_url"] is None
+    finally:
+        _clear_overrides()
+
+
+def test_another_users_podcast_looks_like_it_does_not_exist() -> None:
+    """A non-owner gets the same 404 as a missing id, and nothing is signed."""
+    repository = FakePodcastRepository()
+    theirs = repository.create("theirs", user_id=OTHER_USER)
+    repository.rows[theirs.id] = theirs.model_copy(
+        update={"status": "completed", "audio_url": STORED_AUDIO_URL}
+    )
+    signed: list[str | None] = []
+
+    class RecordingSigner:
+        def sign(self, url: str | None) -> str | None:
+            signed.append(url)
+            return url
+
+    _override_repository(repository)
+    app.dependency_overrides[get_url_signer] = lambda: RecordingSigner()
+    client = TestClient(app)
+
+    try:
+        theirs_response = client.get(f"/podcasts/{theirs.id}")
+        missing_response = client.get("/podcasts/no-such-id")
+        listed = client.get("/podcasts")
+
+        assert theirs_response.status_code == 404
+        assert theirs_response.json() == missing_response.json()
+        assert theirs_response.headers["cache-control"] == "private, no-store"
+        assert listed.json() == []
+        assert signed == []
+    finally:
+        _clear_overrides()
+
+
+def test_a_created_podcast_is_owned_by_the_caller() -> None:
+    repository, generation = _build_fakes()
+    _override_repository(repository)
+    _override_generation_dependencies(generation)
+    client = TestClient(app)
+
+    try:
+        response = client.post("/podcasts", json={"label": "ops"})
+
+        assert response.status_code == 202
+        assert repository.owners[response.json()["id"]] == OWNER
+        assert response.headers["cache-control"] == "private, no-store"
+    finally:
+        _clear_overrides()
+
+
+def test_podcast_reads_are_never_cached() -> None:
+    repository = FakePodcastRepository()
+    created = repository.create("mine", user_id=OWNER)
+    _override_repository(repository)
+    _override_signer()
+    client = TestClient(app)
+
+    try:
+        for path in ("/podcasts", f"/podcasts/{created.id}"):
+            assert client.get(path).headers["cache-control"] == "private, no-store"
     finally:
         _clear_overrides()

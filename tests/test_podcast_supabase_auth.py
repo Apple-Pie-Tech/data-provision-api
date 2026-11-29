@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 from app.main import (
     Settings,
     app,
+    require_identity,
     get_podcast_generation_dependencies,
     get_podcast_repository,
     get_point_reader,
@@ -45,6 +46,7 @@ KID = "provision-test-kid"
 class FakeRepository:
     def __init__(self) -> None:
         self.created: list[str] = []
+        self.owners: list[str] = []
 
     def init_db(self) -> None:
         return None
@@ -52,14 +54,15 @@ class FakeRepository:
     def close(self) -> None:
         return None
 
-    def create(self, label: str) -> PodcastDetail:
+    def create(self, label: str, *, user_id: str) -> PodcastDetail:
         self.created.append(label)
+        self.owners.append(user_id)
         return PodcastDetail(id="podcast-1", label=label, status="pending")
 
-    def list(self) -> list[PodcastDetail]:
+    def list_for_user(self, user_id: str) -> list[PodcastDetail]:
         return []
 
-    def get_by_id(self, podcast_id: str) -> PodcastDetail | None:
+    def get_for_user(self, podcast_id: str, user_id: str) -> PodcastDetail | None:
         return None
 
 
@@ -117,13 +120,16 @@ def _bearer(token: str | None = None) -> dict[str, str]:
 @pytest.fixture
 def repository(monkeypatch: pytest.MonkeyPatch) -> FakeRepository:
     fake = FakeRepository()
+    # This file is about real token verification, so the signed-in default
+    # from tests/conftest.py is removed.
+    app.dependency_overrides.pop(require_identity, None)
     app.dependency_overrides[get_podcast_repository] = lambda: fake
     app.dependency_overrides[get_point_reader] = lambda: FakePointReader()
     app.dependency_overrides[get_podcast_generation_dependencies] = lambda: None
 
     scheduled: list[str] = []
 
-    async def fake_generation(podcast_id: str, settings: Settings) -> None:
+    async def fake_generation(podcast_id: str, settings: Settings, user_id: str) -> None:
         scheduled.append(podcast_id)
 
     monkeypatch.setattr("app.main.run_podcast_generation_from_settings", fake_generation)
@@ -148,20 +154,20 @@ def _unconfigured() -> None:
     app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, supabase_url=None)
 
 
-def test_podcasts_stay_open_when_supabase_url_is_unset(repository: FakeRepository) -> None:
-    """Unset means skip, the same convention as PROVISION_API_KEY.
+def test_everything_is_refused_when_supabase_url_is_unset(repository: FakeRepository) -> None:
+    """Fail closed (ADR-0002): no verifier means no caller, so no user's data.
 
-    This is what lets the services deploy with verification off and be switched
-    on later by a Terraform apply, instead of needing all three repositories to
-    deploy at the same instant.
+    Unlike PROVISION_API_KEY, an unset SUPABASE_URL does not skip the check:
+    every route here returns or creates someone's data.
     """
     _unconfigured()
     client = TestClient(app)
 
-    response = client.post("/podcasts", json={"label": "product-updates"})
-
-    assert response.status_code == 202
-    assert repository.created == ["product-updates"]
+    assert client.post("/podcasts", json={"label": "product-updates"}).status_code == 401
+    assert client.get("/universe").status_code == 401
+    assert client.get("/podcasts").status_code == 401
+    assert client.get("/podcasts/podcast-1").status_code == 401
+    assert repository.created == []
 
 
 def test_a_valid_bearer_token_is_accepted(repository: FakeRepository) -> None:
@@ -172,6 +178,7 @@ def test_a_valid_bearer_token_is_accepted(repository: FakeRepository) -> None:
 
     assert response.status_code == 202
     assert repository.created == ["product-updates"]
+    assert repository.owners == [USER_ID]
 
 
 def test_a_missing_authorization_header_spends_nothing(repository: FakeRepository) -> None:
@@ -257,17 +264,31 @@ def test_an_unreachable_jwks_is_a_503_not_a_401(repository: FakeRepository) -> N
     assert repository.created == [], "nothing may be created when auth is undecidable"
 
 
-def test_the_read_endpoints_stay_open_under_supabase_auth(repository: FakeRepository) -> None:
-    """Re-pins the open-reads decision under the new regime.
-
-    test_podcast_auth.py pins this for the API key; without the same test here,
-    turning on SUPABASE_URL could silently close the reads and no test would
-    notice. Still a deliberate decision, still recorded in
-    infrastructure/aws/README.md.
-    """
+def test_the_read_endpoints_require_a_valid_token(repository: FakeRepository) -> None:
+    """ADR-0002: reads are scoped to the verified caller, so they need a token."""
     _configured()
     client = TestClient(app)
 
-    assert client.get("/universe").status_code == 200
-    assert client.get("/podcasts").status_code == 200
+    for path in ("/universe", "/podcasts", "/podcasts/podcast-1"):
+        assert client.get(path).status_code == 401, path
+        assert client.get(path, headers=_bearer(_token(exp=1))).status_code == 401, path
+        assert client.get(path, headers={"Authorization": "Basic abc"}).status_code == 401
+    assert client.get("/podcasts", headers=_bearer()).status_code == 200
+    assert client.get("/universe", headers=_bearer()).status_code == 200
+    assert client.get("/podcasts/podcast-1", headers=_bearer()).status_code == 404
     assert client.get("/health").status_code == 200
+
+
+def test_a_token_whose_sub_is_not_a_uuid_is_refused(repository: FakeRepository) -> None:
+    """The sub names the user's index, so only a canonical UUID is accepted."""
+    _configured()
+    client = TestClient(app)
+
+    for sub in ("not-a-uuid", "3F1C2A9E-6B7D-4E1A-9C2F-0D5E8B7A6C41"):
+        response = client.get("/universe", headers=_bearer(_token(sub=sub)))
+        assert response.status_code == 401, sub
+    response = client.post(
+        "/podcasts", json={"label": "x"}, headers=_bearer(_token(sub="not-a-uuid"))
+    )
+    assert response.status_code == 401
+    assert repository.created == []
