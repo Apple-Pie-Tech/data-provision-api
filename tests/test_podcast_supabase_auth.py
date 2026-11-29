@@ -292,3 +292,24 @@ def test_a_token_whose_sub_is_not_a_uuid_is_refused(repository: FakeRepository) 
     )
     assert response.status_code == 401
     assert repository.created == []
+
+
+def test_every_refusal_of_a_token_is_never_cached(repository: FakeRepository) -> None:
+    """A 401 or 503 from token verification must not be stored by a cache either."""
+    _configured()
+    client = TestClient(app)
+
+    refusals = [
+        client.get("/universe"),
+        client.get("/universe", headers={"Authorization": "Basic abc"}),
+        client.get("/podcasts", headers=_bearer(_token(exp=1))),
+        client.post("/podcasts", json={"label": "x"}, headers=_bearer(_token(exp=1))),
+    ]
+    _configured(error=RuntimeError("connection refused"))
+    refusals.append(client.get("/podcasts", headers=_bearer()))
+
+    for response in refusals:
+        assert response.status_code in (401, 503), response.request.url
+        assert response.headers.get("cache-control") == "private, no-store", (
+            response.request.url
+        )
