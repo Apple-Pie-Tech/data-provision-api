@@ -74,11 +74,9 @@ class Settings(BaseSettings):
     podcast_max_script_parts: int = Field(default=12, ge=1)
     podcast_timeout_seconds: int = Field(default=120, ge=1)
 
-    # S3 Vectors bucket and index, created by Terraform and shared with
-    # data-ingestion (writer) and story-labeling-api (labeller). This service
-    # only ever reads from it.
+    # S3 Vectors bucket, created by Terraform. This service only ever reads the
+    # caller's own index in it, named by app/user_index.py (ADR-0003).
     s3_vector_bucket: str | None = None
-    s3_vector_index: str = "apple-pie-story-chunks"
     vector_list_batch_size: int = 500
 
 

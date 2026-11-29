@@ -22,6 +22,7 @@ ALLOWED_STATUSES = {PENDING, RUNNING, COMPLETED, FAILED}
 # to order the results and is not exposed.
 _LIST_ATTRIBUTES: tuple[str, ...] = (
     "id",
+    "user_id",
     "label",
     "status",
     "audio_url",
@@ -87,11 +88,13 @@ class PodcastRepository:
     def init_db(self) -> None:
         init_db(self._table)
 
-    def create(self, label: str) -> PodcastDetail:
+    def create(self, label: str, *, user_id: str) -> PodcastDetail:
+        """A new pending podcast owned by `user_id`, the verified caller."""
         podcast_id = str(uuid4())
         now = _now()
         item = {
             "id": podcast_id,
+            "user_id": user_id,
             "label": label,
             "status": PENDING,
             "created_at": now,
@@ -144,18 +147,21 @@ class PodcastRepository:
             values={"status": FAILED, "error": error, "completed_at": _now()},
         )
 
-    def list(self) -> list[PodcastListItem]:
-        """Every podcast, newest first.
+    def list_for_user(self, user_id: str) -> list[PodcastListItem]:
+        """The podcasts `user_id` owns, newest first (ADR-0002).
 
-        A Scan, which is what DynamoDB offers without a sort key, and the order
-        is restored here. Fine at this scale - a handful of rows - and the fix
-        if it ever stops being is a GSI with created_at as its sort key, not a
-        bigger Scan.
+        A filtered Scan, which is what DynamoDB offers without a sort key, and
+        the order is restored here. Fine at this scale - a handful of rows - and
+        the fix if it ever stops being is a GSI on user_id with created_at as
+        its sort key, not a bigger Scan. The owner is checked again on every
+        returned row, so a row without one is never listed (fail closed).
         """
         items: list[Mapping[str, Any]] = []
         kwargs: dict[str, Any] = {
             "ProjectionExpression": ", ".join(f"#{name}" for name in _LIST_ATTRIBUTES),
             "ExpressionAttributeNames": {f"#{name}": name for name in _LIST_ATTRIBUTES},
+            "FilterExpression": "#user_id = :user_id",
+            "ExpressionAttributeValues": {":user_id": user_id},
         }
         while True:
             response = self._table.scan(**kwargs)
@@ -165,6 +171,7 @@ class PodcastRepository:
                 break
             kwargs["ExclusiveStartKey"] = last_key
 
+        items = [item for item in items if item.get("user_id") == user_id]
         items.sort(
             key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")),
             reverse=True,
@@ -172,9 +179,18 @@ class PodcastRepository:
         return [self._to_list_item(item) for item in items]
 
     def get_by_id(self, podcast_id: str) -> PodcastDetail | None:
+        """Any podcast by id, for the generation job. Routes use get_for_user."""
         response = self._table.get_item(Key={"id": podcast_id})
         item = response.get("Item")
         if item is None:
+            return None
+        return self._to_detail(item)
+
+    def get_for_user(self, podcast_id: str, user_id: str) -> PodcastDetail | None:
+        """The podcast if `user_id` owns it, else None - missing or not theirs alike."""
+        response = self._table.get_item(Key={"id": podcast_id})
+        item = response.get("Item")
+        if item is None or item.get("user_id") != user_id:
             return None
         return self._to_detail(item)
 

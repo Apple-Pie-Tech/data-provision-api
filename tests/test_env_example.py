@@ -71,7 +71,8 @@ def test_env_example_uses_placeholders_and_no_real_secrets() -> None:
     assert not any(key.startswith("AZURE_") for key in assignments)
     assert assignments["S3_PODCAST_BUCKET"] == "applepie-podcasts"
     assert assignments["PRESIGNED_URL_TTL_MINUTES"] == "60"
-    assert assignments["S3_VECTOR_INDEX"] == "apple-pie-story-chunks"
+    # No index setting: each caller's index is derived from their user id.
+    assert "S3_VECTOR_INDEX" not in assignments
     assert assignments["DYNAMODB_PODCASTS_TABLE"] == "applepie-podcasts"
 
     # Markers of every credential shape this service has ever carried, kept

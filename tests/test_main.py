@@ -9,6 +9,7 @@ from app.main import (
     get_point_reader,
 )
 from app.config import Settings
+from tests.conftest import OTHER_USER, OWNER
 from app.universe import assemble_universe_graph  # pyright: ignore[reportMissingImports]
 from app.vector_store import VectorPoint  # pyright: ignore[reportMissingImports]
 
@@ -88,10 +89,10 @@ def test_universe_preflight_returns_cors_headers_for_allowed_origin() -> None:
 def test_universe_endpoint_returns_revised_response_for_populated_universe() -> None:
     reader = _override_point_reader(
         [
-            VectorPoint(id="beta-member", label="Beta", is_central=False),
-            VectorPoint(id="alpha-central", label="Alpha", is_central=True),
-            VectorPoint(id="beta-central", label="Beta", is_central=True),
-            VectorPoint(id="alpha-member", label="Alpha", is_central=False),
+            VectorPoint(id="beta-member", label="Beta", is_central=False, user_id=OWNER),
+            VectorPoint(id="alpha-central", label="Alpha", is_central=True, user_id=OWNER),
+            VectorPoint(id="beta-central", label="Beta", is_central=True, user_id=OWNER),
+            VectorPoint(id="alpha-member", label="Alpha", is_central=False, user_id=OWNER),
         ]
     )
     client = TestClient(app)
@@ -102,6 +103,38 @@ def test_universe_endpoint_returns_revised_response_for_populated_universe() -> 
         assert response.status_code == 200
         assert response.json() == assemble_universe_graph(reader.points).model_dump(mode="json")
         assert reader.calls == 1
+    finally:
+        _clear_overrides()
+
+
+def test_universe_drops_points_the_caller_does_not_own() -> None:
+    """Fail closed: another user's point, or an unowned one, never reaches the map."""
+    _override_point_reader(
+        [
+            VectorPoint(id="mine", label="Alpha", is_central=False, user_id=OWNER),
+            VectorPoint(id="theirs", label="Alpha", is_central=False, user_id=OTHER_USER),
+            VectorPoint(id="unowned", label="Alpha", is_central=True),
+        ]
+    )
+    client = TestClient(app)
+
+    try:
+        response = client.get("/universe")
+
+        assert response.status_code == 200
+        assert [point["id"] for point in response.json()["points"]] == ["mine"]
+    finally:
+        _clear_overrides()
+
+
+def test_universe_is_never_cached() -> None:
+    _override_point_reader([])
+    client = TestClient(app)
+
+    try:
+        response = client.get("/universe")
+
+        assert response.headers["cache-control"] == "private, no-store"
     finally:
         _clear_overrides()
 
