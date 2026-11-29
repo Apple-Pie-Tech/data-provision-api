@@ -157,20 +157,22 @@ async def get_supabase_identity(
         raise HTTPException(
             status_code=401,
             detail="unauthorized",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": "Bearer", **NO_STORE_HEADERS},
         )
 
     try:
         return await verifier.verify(token.strip())
     except SupabaseJwtUnavailableError as exc:
         logger.exception("could not verify the access token: Supabase is unreachable")
-        raise HTTPException(status_code=503, detail="auth_unavailable") from exc
+        raise HTTPException(
+            status_code=503, detail="auth_unavailable", headers=NO_STORE_HEADERS
+        ) from exc
     except SupabaseJwtError as exc:
         logger.warning("rejected an access token: %s", exc)
         raise HTTPException(
             status_code=401,
             detail="unauthorized",
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={"WWW-Authenticate": "Bearer", **NO_STORE_HEADERS},
         ) from exc
 
 
