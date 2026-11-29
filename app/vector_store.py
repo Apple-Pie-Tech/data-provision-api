@@ -25,6 +25,9 @@ class VectorPoint:
     text: Any | None = None
     timestamp: Any | None = None
     user_id: Any | None = None
+    # Centroids only: keys of the nearest topics' centroids in the same index,
+    # written by story-labeling-api (ADR-0008).
+    related_keys: tuple[str, ...] = ()
 
 
 class S3VectorsListClient(Protocol):
@@ -148,7 +151,15 @@ class S3VectorsPointReader:
             text=metadata.get("text"),
             timestamp=metadata.get("timestamp"),
             user_id=metadata.get("user_id"),
+            related_keys=S3VectorsPointReader._related_keys(metadata),
         )
+
+    @staticmethod
+    def _related_keys(metadata: Mapping[str, Any]) -> tuple[str, ...]:
+        value = metadata.get("related_centroid_keys")
+        if not isinstance(value, list):
+            return ()
+        return tuple(key for key in value if isinstance(key, str) and key)
 
     @staticmethod
     def _extract_label(metadata: Mapping[str, Any]) -> str | None:
