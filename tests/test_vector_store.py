@@ -1,6 +1,6 @@
 """Reader tests written against the *real* producer metadata shapes.
 
-Two services write into the shared S3 Vectors index and neither writes a
+Two services write into each user's S3 Vectors index and neither writes a
 top-level `label`:
 
 * `data-ingestion/app/vector_store.py` writes the raw chunk metadata
@@ -31,14 +31,16 @@ from app.vector_store import (  # pyright: ignore[reportMissingImports]
 
 
 BUCKET = "applepie-vectors"
-INDEX = "apple-pie-story-chunks"
+INDEX = "user-d14581b9f6c0f42d3050e80d04d7cdc7"
+OWNER = "3f1c2a9e-6b7d-4e1a-9c2f-0d5e8b7a6c41"
+OTHER_USER = "0b6f3e1d-2c4a-4f5b-8e9d-7a1c3b5d9e20"
 SCOPE = "full_collection_original_embedding_space"
 
 
 def ingested_chunk_metadata(
     *,
     text: str = "a memory",
-    user_id: str = "user-1",
+    user_id: str = OWNER,
     audio_url: str | None = None,
 ) -> dict[str, Any]:
     """Exactly what data-ingestion writes, before labeling has ever run."""
@@ -90,10 +92,12 @@ def noise_chunk_metadata(**kwargs: Any) -> dict[str, Any]:
     return metadata
 
 
-def centroid_metadata(theme: str, *, cluster_id: int = 0) -> dict[str, Any]:
+def centroid_metadata(
+    theme: str, *, cluster_id: int = 0, user_id: str | None = OWNER
+) -> dict[str, Any]:
     """A synthetic centroid point, as story-labeling-api writes it."""
 
-    return {
+    metadata: dict[str, Any] = {
         "is_centroid": True,
         "clustering_algorithm": "hdbscan",
         "clustering_scope": SCOPE,
@@ -103,6 +107,9 @@ def centroid_metadata(theme: str, *, cluster_id: int = 0) -> dict[str, Any]:
         "clustering_description": "a description",
         "clustering_is_noise": False,
     }
+    if user_id is not None:
+        metadata["user_id"] = user_id
+    return metadata
 
 
 def record(key: str, metadata: dict[str, Any] | None) -> dict[str, Any]:
@@ -112,13 +119,26 @@ def record(key: str, metadata: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+class FakeClientError(Exception):
+    """Shaped like botocore's ClientError: the error code is in `response`."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.response = {"Error": {"Code": code, "Message": code}}
+
+
 class FakeS3Vectors:
-    def __init__(self, pages: list[list[dict[str, Any]]]) -> None:
+    def __init__(
+        self, pages: list[list[dict[str, Any]]], *, error: Exception | None = None
+    ) -> None:
         self.pages = pages
+        self.error = error
         self.calls: list[dict[str, Any]] = []
 
     def list_vectors(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
         index = int(kwargs.get("nextToken", "0"))
         if index >= len(self.pages):
             return {"vectors": []}
@@ -132,7 +152,8 @@ def make_reader(
     pages: list[list[dict[str, Any]]],
     **kwargs: Any,
 ) -> tuple[S3VectorsPointReader, FakeS3Vectors]:
-    client = FakeS3Vectors(pages)
+    client = FakeS3Vectors(pages, error=kwargs.pop("error", None))
+    kwargs.setdefault("owner_user_id", OWNER)
     return S3VectorsPointReader(client, BUCKET, INDEX, **kwargs), client
 
 
@@ -164,7 +185,7 @@ async def test_reader_reads_the_label_from_the_flat_clustering_key() -> None:
             is_central=False,
             text="hello",
             timestamp="2026-01-01T00:00:00Z",
-            user_id="user-1",
+            user_id=OWNER,
         )
     ]
     assert client.calls == [
@@ -203,7 +224,7 @@ async def test_reader_reads_centroid_points_from_the_same_key() -> None:
             is_central=True,
             text=None,
             timestamp=None,
-            user_id=None,
+            user_id=OWNER,
         )
     ]
 
@@ -338,3 +359,47 @@ def test_page_size_cannot_exceed_the_api_limit() -> None:
     reader, _ = make_reader([[]], page_size=5000)
 
     assert reader._page_size == MAX_VECTORS_PER_LIST
+
+
+@pytest.mark.asyncio
+async def test_a_user_with_no_index_reads_as_an_empty_map() -> None:
+    """The index is created on the first recording; before that the map is empty."""
+    reader, _ = make_reader([], error=FakeClientError("NotFoundException"))
+
+    assert await reader.read_points() == []
+
+
+@pytest.mark.asyncio
+async def test_any_other_read_failure_still_raises() -> None:
+    reader, _ = make_reader([], error=FakeClientError("AccessDeniedException"))
+
+    with pytest.raises(FakeClientError):
+        await reader.read_points()
+
+
+@pytest.mark.asyncio
+async def test_points_not_owned_by_the_caller_are_dropped() -> None:
+    """Fail closed: a point with another user's id, or none, is never returned."""
+    reader, _ = make_reader(
+        [
+            [
+                record("mine", labelled_chunk_metadata("Kitchen")),
+                record("theirs", labelled_chunk_metadata("Kitchen", user_id=OTHER_USER)),
+                record("unowned-centroid", centroid_metadata("Kitchen", user_id=None)),
+                record("my-centroid", centroid_metadata("Kitchen")),
+            ]
+        ]
+    )
+
+    points = await reader.read_points()
+
+    assert [point.id for point in points] == ["mine", "my-centroid"]
+
+
+@pytest.mark.asyncio
+async def test_the_reader_reads_only_the_index_it_was_given() -> None:
+    reader, client = make_reader([[record("mine", labelled_chunk_metadata("Kitchen"))]])
+
+    await reader.read_points()
+
+    assert {call["indexName"] for call in client.calls} == {INDEX}
