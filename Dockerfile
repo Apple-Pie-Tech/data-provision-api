@@ -4,8 +4,8 @@
 # runs under `docker run` and under Lambda.
 #
 # x86_64 to match the other two services; Graviton would be ~20% cheaper, which
-# is nothing inside the always-free Lambda tier, and story-labeling-api cannot
-# go arm64 at all (hdbscan publishes no aarch64 wheel).
+# is nothing inside the always-free Lambda tier. ADR-0012 moves all three to
+# arm64 together.
 ARG LWA_ARCH=x86_64
 FROM public.ecr.aws/awsguru/aws-lambda-adapter:1.1.0-${LWA_ARCH} AS lambda-adapter
 
