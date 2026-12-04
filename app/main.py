@@ -15,6 +15,8 @@ from app.entitlements import (  # pyright: ignore[reportMissingImports]
     EntitlementUnavailableError,
     PodcastAccessGate,
     RevenueCatEntitlementChecker,
+    SecretKeyEntitlementChecker,
+    SupportsEntitlementCheck,
     parse_allowed_user_ids,
 )
 from app.podcast_clients import (  # pyright: ignore[reportMissingImports]
@@ -41,6 +43,7 @@ from app.podcast_schemas import (  # pyright: ignore[reportMissingImports]
     PodcastListItem,
 )
 from app.schemas import UniverseResponse  # pyright: ignore[reportMissingImports]
+from app.secrets import fetch_secret  # pyright: ignore[reportMissingImports]
 from app.supabase_jwt import (  # pyright: ignore[reportMissingImports]
     SupabaseIdentity,
     SupabaseJwtError,
@@ -194,6 +197,8 @@ async def require_identity(
 def _build_podcast_access_gate(
     allowed_user_ids: str,
     revenuecat_secret_api_key: str | None,
+    revenuecat_secret_api_key_secret_arn: str | None,
+    aws_region: str,
     entitlement_id: str,
     api_base_url: str,
     timeout_seconds: float,
@@ -202,17 +207,29 @@ def _build_podcast_access_gate(
     """One gate per process, so its entitlement cache survives between requests.
 
     Cached on the values for the same reason as the Supabase verifier above.
+    A key whose ARN is set but did not resolve at startup is retried on each
+    check, and is a 503 until it resolves, never a silent "no RevenueCat".
     """
-    checker = None
-    if revenuecat_secret_api_key:
-        checker = CachingEntitlementChecker(
+
+    def build_checker(secret_api_key: str) -> SupportsEntitlementCheck:
+        return CachingEntitlementChecker(
             RevenueCatEntitlementChecker(
-                secret_api_key=revenuecat_secret_api_key,
+                secret_api_key=secret_api_key,
                 entitlement_id=entitlement_id,
                 base_url=api_base_url,
                 timeout_seconds=timeout_seconds,
             ),
             ttl_seconds=cache_seconds,
+        )
+
+    checker: SupportsEntitlementCheck | None = None
+    if revenuecat_secret_api_key:
+        checker = build_checker(revenuecat_secret_api_key)
+    elif revenuecat_secret_api_key_secret_arn:
+        arn = revenuecat_secret_api_key_secret_arn
+        checker = SecretKeyEntitlementChecker(
+            resolve_key=lambda: fetch_secret(arn, region=aws_region),
+            build=build_checker,
         )
     return PodcastAccessGate(
         allowed_user_ids=parse_allowed_user_ids(allowed_user_ids),
@@ -224,6 +241,8 @@ def get_podcast_access_gate(settings: Settings = Depends(get_settings)) -> Podca
     return _build_podcast_access_gate(
         settings.podcast_allowed_user_ids,
         (settings.revenuecat_secret_api_key or "").strip() or None,
+        (settings.revenuecat_secret_api_key_secret_arn or "").strip() or None,
+        settings.aws_region,
         settings.revenuecat_entitlement_id,
         settings.revenuecat_api_base_url,
         settings.revenuecat_timeout_seconds,
@@ -280,10 +299,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     if not (resolved_settings.revenuecat_secret_api_key or "").strip():
-        logger.warning(
-            "REVENUECAT_SECRET_API_KEY is not set; POST /podcasts accepts only the "
-            "user ids in PODCAST_ALLOWED_USER_IDS"
-        )
+        if (resolved_settings.revenuecat_secret_api_key_secret_arn or "").strip():
+            logger.warning(
+                "REVENUECAT_SECRET_API_KEY_SECRET_ARN did not resolve; POST /podcasts "
+                "answers 503 to users off PODCAST_ALLOWED_USER_IDS until it does"
+            )
+        else:
+            logger.warning(
+                "REVENUECAT_SECRET_API_KEY is not set; POST /podcasts accepts only the "
+                "user ids in PODCAST_ALLOWED_USER_IDS"
+            )
 
     if not _configured_supabase_url(resolved_settings):
         # Worth its own line: with SUPABASE_URL unset the API key above is the

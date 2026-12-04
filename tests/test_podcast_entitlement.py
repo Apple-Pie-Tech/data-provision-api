@@ -26,6 +26,7 @@ from app.entitlements import (
     EntitlementUnavailableError,
     PodcastAccessGate,
     RevenueCatEntitlementChecker,
+    SecretKeyEntitlementChecker,
     parse_allowed_user_ids,
 )
 from app.main import (
@@ -463,3 +464,85 @@ def test_a_well_formed_allow_list_is_accepted() -> None:
     settings = Settings(_env_file=None, podcast_allowed_user_ids=f"{OWNER}, {OTHER_USER}")
 
     assert settings.podcast_allowed_user_ids == f"{OWNER}, {OTHER_USER}"
+
+
+# --- A RevenueCat key configured by ARN that did not resolve at startup -------
+
+SECRET_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:revenuecat"
+
+
+def test_an_unresolved_key_is_unavailable_not_a_denial() -> None:
+    built: list[str] = []
+    checker = SecretKeyEntitlementChecker(
+        resolve_key=lambda: None,
+        build=lambda key: built.append(key) or CountingChecker([True]),
+    )
+
+    with pytest.raises(EntitlementUnavailableError):
+        asyncio.run(checker.is_entitled(OWNER))
+    assert built == []
+
+
+def test_the_key_is_resolved_again_on_a_later_check_and_then_kept() -> None:
+    keys: list[str | None] = [None, SECRET_KEY]
+    resolves: list[int] = []
+    built: list[str] = []
+    inner = CountingChecker([True])
+
+    def resolve_key() -> str | None:
+        resolves.append(1)
+        return keys[min(len(resolves), len(keys)) - 1]
+
+    def build(key: str) -> CountingChecker:
+        built.append(key)
+        return inner
+
+    checker = SecretKeyEntitlementChecker(resolve_key=resolve_key, build=build)
+
+    with pytest.raises(EntitlementUnavailableError):
+        asyncio.run(checker.is_entitled(OWNER))
+    assert asyncio.run(checker.is_entitled(OWNER)) is True
+    assert asyncio.run(checker.is_entitled(OWNER)) is True
+
+    assert len(resolves) == 2, "a resolved key is not fetched again"
+    assert built == [SECRET_KEY]
+    assert inner.calls == [OWNER, OWNER]
+
+
+def test_an_unresolved_revenuecat_secret_answers_503_not_403(
+    repository: FakeRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arns: list[str] = []
+
+    def unresolved(arn: str, *, region: str) -> None:
+        arns.append(arn)
+        return None
+
+    monkeypatch.setattr("app.main.fetch_secret", unresolved)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        provision_api_key=API_KEY,
+        revenuecat_secret_api_key_secret_arn=SECRET_ARN,
+    )
+
+    response = _post(TestClient(app))
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "entitlement_unavailable"}
+    assert response.headers["cache-control"] == "private, no-store"
+    assert arns == [SECRET_ARN]
+    assert repository.created == []
+
+
+def test_an_allow_listed_user_passes_while_the_revenuecat_secret_is_unresolved(
+    repository: FakeRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.main.fetch_secret", lambda arn, *, region: None)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        provision_api_key=API_KEY,
+        podcast_allowed_user_ids=OWNER,
+        revenuecat_secret_api_key_secret_arn=SECRET_ARN,
+    )
+
+    assert _post(TestClient(app)).status_code == 202

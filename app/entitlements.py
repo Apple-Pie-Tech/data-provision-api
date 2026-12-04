@@ -25,6 +25,7 @@ read as "entitled".
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -185,6 +186,37 @@ class CachingEntitlementChecker:
         return verdict
 
 
+class SecretKeyEntitlementChecker:
+    """A RevenueCat key configured by Secrets Manager ARN that may not have resolved.
+
+    `get_settings()` resolves secrets once, at cold start, and treats a failure
+    as unset. For the RevenueCat key that would mean "no RevenueCat", so every
+    user off the allow-list would get a 403 for the life of the environment.
+    Instead, each check retries `resolve_key` until it returns a key, and is
+    `EntitlementUnavailableError` (a 503) until then. Once resolved, the checker
+    from `build(key)` answers every later check and the key is not fetched again.
+    """
+
+    def __init__(
+        self,
+        *,
+        resolve_key: Callable[[], str | None],
+        build: Callable[[str], SupportsEntitlementCheck],
+    ) -> None:
+        self._resolve_key = resolve_key
+        self._build = build
+        self._checker: SupportsEntitlementCheck | None = None
+
+    async def is_entitled(self, user_id: str) -> bool:
+        if self._checker is None:
+            # Off the event loop: resolving is a blocking Secrets Manager call.
+            key = await asyncio.to_thread(self._resolve_key)
+            if not key:
+                raise EntitlementUnavailableError("the RevenueCat secret key is not resolved")
+            self._checker = self._build(key)
+        return await self._checker.is_entitled(user_id)
+
+
 class PodcastAccessGate:
     """Allow-list first, then RevenueCat. No RevenueCat key: allow-list only."""
 
@@ -212,6 +244,7 @@ __all__ = [
     "EntitlementUnavailableError",
     "PodcastAccessGate",
     "RevenueCatEntitlementChecker",
+    "SecretKeyEntitlementChecker",
     "SupportsEntitlementCheck",
     "parse_allowed_user_ids",
 ]
