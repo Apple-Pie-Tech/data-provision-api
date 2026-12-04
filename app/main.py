@@ -10,6 +10,15 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.auth import NO_STORE_HEADERS, Identity, identity_from  # pyright: ignore[reportMissingImports]
 from app.config import Settings, get_settings
+from app.entitlements import (  # pyright: ignore[reportMissingImports]
+    CachingEntitlementChecker,
+    EntitlementUnavailableError,
+    PodcastAccessGate,
+    RevenueCatEntitlementChecker,
+    SecretKeyEntitlementChecker,
+    SupportsEntitlementCheck,
+    parse_allowed_user_ids,
+)
 from app.podcast_clients import (  # pyright: ignore[reportMissingImports]
     DEFAULT_AUDIO_VOICE,
     DEFAULT_HOST_B_VOICE,
@@ -34,6 +43,7 @@ from app.podcast_schemas import (  # pyright: ignore[reportMissingImports]
     PodcastListItem,
 )
 from app.schemas import UniverseResponse  # pyright: ignore[reportMissingImports]
+from app.secrets import fetch_secret  # pyright: ignore[reportMissingImports]
 from app.supabase_jwt import (  # pyright: ignore[reportMissingImports]
     SupabaseIdentity,
     SupabaseJwtError,
@@ -183,6 +193,94 @@ async def require_identity(
     return identity_from(verified)
 
 
+@lru_cache(maxsize=1)
+def _build_podcast_access_gate(
+    allowed_user_ids: str,
+    revenuecat_secret_api_key: str | None,
+    revenuecat_secret_api_key_secret_arn: str | None,
+    aws_region: str,
+    entitlement_id: str,
+    api_base_url: str,
+    timeout_seconds: float,
+    cache_seconds: int,
+) -> PodcastAccessGate:
+    """One gate per process, so its entitlement cache survives between requests.
+
+    Cached on the values for the same reason as the Supabase verifier above.
+    A key whose ARN is set but did not resolve at startup is retried on each
+    check, and is a 503 until it resolves, never a silent "no RevenueCat".
+    """
+
+    def build_checker(secret_api_key: str) -> SupportsEntitlementCheck:
+        return CachingEntitlementChecker(
+            RevenueCatEntitlementChecker(
+                secret_api_key=secret_api_key,
+                entitlement_id=entitlement_id,
+                base_url=api_base_url,
+                timeout_seconds=timeout_seconds,
+            ),
+            ttl_seconds=cache_seconds,
+        )
+
+    checker: SupportsEntitlementCheck | None = None
+    if revenuecat_secret_api_key:
+        checker = build_checker(revenuecat_secret_api_key)
+    elif revenuecat_secret_api_key_secret_arn:
+        arn = revenuecat_secret_api_key_secret_arn
+        checker = SecretKeyEntitlementChecker(
+            resolve_key=lambda: fetch_secret(arn, region=aws_region),
+            build=build_checker,
+        )
+    return PodcastAccessGate(
+        allowed_user_ids=parse_allowed_user_ids(allowed_user_ids),
+        checker=checker,
+    )
+
+
+def get_podcast_access_gate(settings: Settings = Depends(get_settings)) -> PodcastAccessGate:
+    return _build_podcast_access_gate(
+        settings.podcast_allowed_user_ids,
+        (settings.revenuecat_secret_api_key or "").strip() or None,
+        (settings.revenuecat_secret_api_key_secret_arn or "").strip() or None,
+        settings.aws_region,
+        settings.revenuecat_entitlement_id,
+        settings.revenuecat_api_base_url,
+        settings.revenuecat_timeout_seconds,
+        settings.podcast_entitlement_cache_seconds,
+    )
+
+
+async def require_podcast_entitlement(
+    identity: Identity = Depends(require_identity),
+    gate: PodcastAccessGate = Depends(get_podcast_access_gate),
+    settings: Settings = Depends(get_settings),
+) -> None:
+    """Refuse POST /podcasts unless the caller may spend podcast budget (PLAN F).
+
+    The verified JWT subject is the only id checked. A valid public x-api-key
+    does not help: that key only deters drive-by calls. RevenueCat being down is
+    a 503, mirroring the JWKS outage in get_supabase_identity: it is not the
+    user's fault, so it is not a 403, and it is never a pass.
+    """
+    try:
+        allowed = await gate.allows(identity.user_id)
+    except EntitlementUnavailableError as exc:
+        logger.exception("could not check the podcast entitlement: RevenueCat is unavailable")
+        raise HTTPException(
+            status_code=503, detail="entitlement_unavailable", headers=NO_STORE_HEADERS
+        ) from exc
+    if not allowed:
+        reason = (
+            f"no active {settings.revenuecat_entitlement_id} entitlement"
+            if gate.checks_revenuecat
+            else "not on PODCAST_ALLOWED_USER_IDS and RevenueCat is not configured"
+        )
+        logger.warning("refused POST /podcasts for user %s: %s", identity.user_id, reason)
+        raise HTTPException(
+            status_code=403, detail="podcast_entitlement_required", headers=NO_STORE_HEADERS
+        )
+
+
 def _parse_cors_allow_origins(raw_value: str) -> list[str]:
     return [origin for origin in (item.strip() for item in raw_value.split(",")) if origin]
 
@@ -206,6 +304,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "PROVISION_API_KEY is not set; POST /podcasts accepts unauthenticated "
             "requests, and each one spends Bedrock and Polly budget"
         )
+
+    if not (resolved_settings.revenuecat_secret_api_key or "").strip():
+        if (resolved_settings.revenuecat_secret_api_key_secret_arn or "").strip():
+            logger.warning(
+                "REVENUECAT_SECRET_API_KEY_SECRET_ARN did not resolve; POST /podcasts "
+                "answers 503 to users off PODCAST_ALLOWED_USER_IDS until it does"
+            )
+        else:
+            logger.warning(
+                "REVENUECAT_SECRET_API_KEY is not set; POST /podcasts accepts only the "
+                "user ids in PODCAST_ALLOWED_USER_IDS"
+            )
 
     if not _configured_supabase_url(resolved_settings):
         # Worth its own line: with SUPABASE_URL unset the API key above is the
@@ -426,8 +536,9 @@ async def get_universe(
     response_model=PodcastDetail,
     status_code=202,
     # The API key is listed here so a caller without it is refused before the
-    # body is parsed; require_identity runs before any billable work too.
-    dependencies=[Depends(require_provision_api_key)],
+    # body is parsed; require_identity runs before any billable work too, and
+    # the entitlement gate after it, so only an allowed user starts a job.
+    dependencies=[Depends(require_provision_api_key), Depends(require_podcast_entitlement)],
 )
 async def create_podcast(
     payload: PodcastCreateRequest,
@@ -498,9 +609,11 @@ __all__ = [
     "get_url_signer",
     "get_point_reader",
     "get_podcast_generation_dependencies",
+    "get_podcast_access_gate",
     "get_podcast_repository",
     "get_settings",
     "require_identity",
+    "require_podcast_entitlement",
     "record_bootstrap_failure",
     "run_podcast_generation",
     "run_podcast_generation_from_settings",

@@ -1,10 +1,15 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.secrets import resolve_secret_fields  # pyright: ignore[reportMissingImports]
 
+from app.entitlements import (  # pyright: ignore[reportMissingImports]
+    DEFAULT_PODCAST_ENTITLEMENT_ID,
+    DEFAULT_REVENUECAT_API_BASE_URL,
+    parse_allowed_user_ids,
+)
 from app.url_signing import (  # pyright: ignore[reportMissingImports]
     DEFAULT_PRESIGNED_URL_TTL_MINUTES,
 )
@@ -41,6 +46,21 @@ class Settings(BaseSettings):
     supabase_jwt_secret: str | None = None
     supabase_jwt_secret_arn: str | None = None
     supabase_jwks_cache_seconds: int = 600
+
+    # Who may call POST /podcasts (app/entitlements.py). Comma-separated
+    # Supabase user ids that pass without RevenueCat: web and dev users until
+    # subscriptions launch. Server configuration, never a client flag.
+    podcast_allowed_user_ids: str = ""
+    # RevenueCat secret API key (sk_...), used to read the `podcast_generation`
+    # entitlement. Terraform passes the ARN; the value is resolved at startup.
+    # Unset means only the allow-list passes: the gate never fails open.
+    revenuecat_secret_api_key: str | None = None
+    revenuecat_secret_api_key_secret_arn: str | None = None
+    revenuecat_entitlement_id: str = DEFAULT_PODCAST_ENTITLEMENT_ID
+    revenuecat_api_base_url: str = DEFAULT_REVENUECAT_API_BASE_URL
+    revenuecat_timeout_seconds: float = Field(default=5.0, gt=0)
+    # How long one user's entitlement verdict is reused before asking again.
+    podcast_entitlement_cache_seconds: int = Field(default=300, ge=0)
 
     cors_allow_origins: str = (
         "http://127.0.0.1:8081,http://localhost:8081,"
@@ -79,11 +99,20 @@ class Settings(BaseSettings):
     s3_vector_bucket: str | None = None
     vector_list_batch_size: int = 500
 
+    @field_validator("podcast_allowed_user_ids")
+    @classmethod
+    def _validate_podcast_allowed_user_ids(cls, value: str) -> str:
+        # Parsed here only to reject a malformed entry at startup; the gate
+        # parses it again when it is built.
+        parse_allowed_user_ids(value)
+        return value
+
 
 # Target field -> the setting holding the ARN to resolve it from.
 SECRET_FIELD_ARNS = {
     "fal_key": "fal_key_secret_arn",
     "provision_api_key": "provision_api_key_secret_arn",
+    "revenuecat_secret_api_key": "revenuecat_secret_api_key_secret_arn",
     "supabase_jwt_secret": "supabase_jwt_secret_arn",
 }
 
