@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.secrets import resolve_secret_fields  # pyright: ignore[reportMissingImports]
@@ -8,6 +8,7 @@ from app.secrets import resolve_secret_fields  # pyright: ignore[reportMissingIm
 from app.entitlements import (  # pyright: ignore[reportMissingImports]
     DEFAULT_PODCAST_ENTITLEMENT_ID,
     DEFAULT_REVENUECAT_API_BASE_URL,
+    parse_allowed_user_ids,
 )
 from app.url_signing import (  # pyright: ignore[reportMissingImports]
     DEFAULT_PRESIGNED_URL_TTL_MINUTES,
@@ -97,6 +98,14 @@ class Settings(BaseSettings):
     # caller's own index in it, named by app/user_index.py (ADR-0003).
     s3_vector_bucket: str | None = None
     vector_list_batch_size: int = 500
+
+    @field_validator("podcast_allowed_user_ids")
+    @classmethod
+    def _validate_podcast_allowed_user_ids(cls, value: str) -> str:
+        # Parsed here only to reject a malformed entry at startup; the gate
+        # parses it again when it is built.
+        parse_allowed_user_ids(value)
+        return value
 
 
 # Target field -> the setting holding the ARN to resolve it from.

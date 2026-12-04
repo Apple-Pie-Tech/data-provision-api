@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.config import SECRET_FIELD_ARNS, Settings
 from app.entitlements import (
@@ -435,3 +436,30 @@ def test_the_read_routes_are_not_gated(repository: FakeRepository) -> None:
 
     assert response.status_code == 200
     assert json.loads(response.text) == []
+
+
+# --- Configuration ------------------------------------------------------------
+
+
+def test_a_malformed_allow_list_fails_settings_validation() -> None:
+    """A typo fails startup instead of turning every request into a 500."""
+    with pytest.raises(ValidationError, match="PODCAST_ALLOWED_USER_IDS"):
+        Settings(_env_file=None, podcast_allowed_user_ids=f"{OWNER},not-a-uuid")
+
+
+def test_a_malformed_allow_list_in_the_environment_fails_get_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PODCAST_ALLOWED_USER_IDS", "not-a-uuid")
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(ValidationError):
+            get_settings()
+    finally:
+        get_settings.cache_clear()
+
+
+def test_a_well_formed_allow_list_is_accepted() -> None:
+    settings = Settings(_env_file=None, podcast_allowed_user_ids=f"{OWNER}, {OTHER_USER}")
+
+    assert settings.podcast_allowed_user_ids == f"{OWNER}, {OTHER_USER}"
