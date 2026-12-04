@@ -229,6 +229,10 @@ class PodcastAccessGate:
         self._allowed_user_ids = allowed_user_ids
         self._checker = checker
 
+    @property
+    def checks_revenuecat(self) -> bool:
+        return self._checker is not None
+
     async def allows(self, user_id: str) -> bool:
         if user_id in self._allowed_user_ids:
             return True

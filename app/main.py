@@ -253,6 +253,7 @@ def get_podcast_access_gate(settings: Settings = Depends(get_settings)) -> Podca
 async def require_podcast_entitlement(
     identity: Identity = Depends(require_identity),
     gate: PodcastAccessGate = Depends(get_podcast_access_gate),
+    settings: Settings = Depends(get_settings),
 ) -> None:
     """Refuse POST /podcasts unless the caller may spend podcast budget (PLAN F).
 
@@ -269,6 +270,12 @@ async def require_podcast_entitlement(
             status_code=503, detail="entitlement_unavailable", headers=NO_STORE_HEADERS
         ) from exc
     if not allowed:
+        reason = (
+            f"no active {settings.revenuecat_entitlement_id} entitlement"
+            if gate.checks_revenuecat
+            else "not on PODCAST_ALLOWED_USER_IDS and RevenueCat is not configured"
+        )
+        logger.warning("refused POST /podcasts for user %s: %s", identity.user_id, reason)
         raise HTTPException(
             status_code=403, detail="podcast_entitlement_required", headers=NO_STORE_HEADERS
         )

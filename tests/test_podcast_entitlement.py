@@ -546,3 +546,32 @@ def test_an_allow_listed_user_passes_while_the_revenuecat_secret_is_unresolved(
     )
 
     assert _post(TestClient(app)).status_code == 202
+
+
+# --- Logging a refusal --------------------------------------------------------
+
+
+def test_a_refusal_is_logged_with_the_user_and_the_reason(
+    repository: FakeRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    _use_gate(allowed=frozenset(), fake=_responding(200, _subscriber({})))
+
+    with caplog.at_level("WARNING", logger="app.main"):
+        assert _post(TestClient(app)).status_code == 403
+
+    (record,) = [r for r in caplog.records if "refused POST /podcasts" in r.getMessage()]
+    assert OWNER in record.getMessage()
+    assert "no active podcast_generation entitlement" in record.getMessage()
+
+
+def test_a_refusal_without_revenuecat_is_logged_as_not_allow_listed(
+    repository: FakeRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    _use_gate(allowed=frozenset(), fake=None)
+
+    with caplog.at_level("WARNING", logger="app.main"):
+        assert _post(TestClient(app)).status_code == 403
+
+    (record,) = [r for r in caplog.records if "refused POST /podcasts" in r.getMessage()]
+    assert OWNER in record.getMessage()
+    assert "not on PODCAST_ALLOWED_USER_IDS and RevenueCat is not configured" in record.getMessage()
