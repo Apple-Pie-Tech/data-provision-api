@@ -30,6 +30,29 @@ class VectorPoint:
     related_keys: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class StoredRecord:
+    """One record of the index, labelled or not, reduced to what counting needs.
+
+    Unlike VectorPoint this includes the chunks story-labeling has not
+    clustered yet, so a user with a memory or two can be told they have them
+    before any topic exists.
+    """
+
+    key: str
+    user_id: Any | None
+    input_id: str | None
+    is_centroid: bool
+
+
+@dataclass(frozen=True, slots=True)
+class UniverseRead:
+    """Everything one pass over the index yields: the map points and the records."""
+
+    points: tuple[VectorPoint, ...] = ()
+    records: tuple[StoredRecord, ...] = ()
+
+
 class S3VectorsListClient(Protocol):
     def list_vectors(self, **kwargs: Any) -> dict[str, Any]: ...
 
@@ -65,7 +88,12 @@ class S3VectorsPointReader:
         self._max_chunks = max_chunks
 
     async def read_points(self) -> list[VectorPoint]:
+        return list((await self.read_universe()).points)
+
+    async def read_universe(self) -> UniverseRead:
+        """Read the index once, keeping the caller's labelled points and all their records."""
         points: list[VectorPoint] = []
+        records: list[StoredRecord] = []
         next_token: str | None = None
 
         while True:
@@ -83,17 +111,20 @@ class S3VectorsPointReader:
                 page = await asyncio.to_thread(self._client.list_vectors, **kwargs)
             except Exception as exc:
                 if _error_code(exc) == "NotFoundException":
-                    return []
+                    return UniverseRead()
                 raise
 
             for record in page.get("vectors") or []:
+                stored = self._stored_record(record)
+                if stored is not None and stored.user_id == self._owner_user_id:
+                    records.append(stored)
                 point = self._normalize_record(record)
                 if point is not None and point.user_id == self._owner_user_id:
                     points.append(point)
 
             next_token = page.get("nextToken")
             if not next_token:
-                return points
+                return UniverseRead(points=tuple(points), records=tuple(records))
 
     async def read_points_for_label(self, label: str | None) -> list[VectorPoint]:
         """Source chunks for one cluster label, for podcast script generation.
@@ -118,6 +149,25 @@ class S3VectorsPointReader:
             return filtered_points
 
         return filtered_points[: self._max_chunks]
+
+    @staticmethod
+    def _stored_record(record: Any) -> StoredRecord | None:
+        if not isinstance(record, Mapping):
+            return None
+
+        key = record.get("key")
+        metadata = record.get("metadata")
+        if not isinstance(key, str) or not key:
+            return None
+        if not isinstance(metadata, Mapping):
+            return None
+
+        return StoredRecord(
+            key=key,
+            user_id=metadata.get("user_id"),
+            input_id=S3VectorsPointReader._optional_string(metadata.get("input_id")),
+            is_centroid=bool(metadata.get("is_centroid", False)),
+        )
 
     @staticmethod
     def _normalize_record(record: Any) -> VectorPoint | None:
@@ -201,5 +251,7 @@ __all__ = [
     "MAX_VECTORS_PER_LIST",
     "S3VectorsListClient",
     "S3VectorsPointReader",
+    "StoredRecord",
+    "UniverseRead",
     "VectorPoint",
 ]
