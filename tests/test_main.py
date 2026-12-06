@@ -147,7 +147,12 @@ def test_universe_endpoint_returns_empty_response_for_empty_universe() -> None:
         response = client.get("/universe")
 
         assert response.status_code == 200
-        assert response.json() == {"points": [], "edges": []}
+        assert response.json() == {
+            "points": [],
+            "edges": [],
+            "memory_count": 0,
+            "topic_count": 0,
+        }
         assert reader.calls == 1
     finally:
         _clear_overrides()

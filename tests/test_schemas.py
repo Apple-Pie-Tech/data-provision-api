@@ -54,6 +54,14 @@ def test_universe_response_serializes_revised_model() -> None:
             },
         ],
         "edges": [{"source_id": "topic-child", "target_id": "topic-central"}],
+        "memory_count": 0,
+        "topic_count": 0,
     }
 
     _assert_no_removed_fields(payload)
+
+
+def test_universe_response_carries_memory_and_topic_counts() -> None:
+    payload = UniverseResponse(memory_count=2, topic_count=1).model_dump(mode="json")
+
+    assert payload == {"points": [], "edges": [], "memory_count": 2, "topic_count": 1}
