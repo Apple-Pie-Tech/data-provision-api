@@ -11,24 +11,27 @@ from app.main import (
 from app.config import Settings
 from tests.conftest import OTHER_USER, OWNER
 from app.universe import assemble_universe_graph  # pyright: ignore[reportMissingImports]
-from app.vector_store import VectorPoint  # pyright: ignore[reportMissingImports]
+from app.vector_store import StoredRecord, UniverseRead, VectorPoint  # pyright: ignore[reportMissingImports]
 
 
 class FakePointReader:
-    def __init__(self, points: list[VectorPoint]) -> None:
+    def __init__(
+        self, points: list[VectorPoint], records: list[StoredRecord] | None = None
+    ) -> None:
         self.points = points
+        self.records = records or []
         self.calls = 0
 
-    async def read_points(self) -> list[VectorPoint]:
+    async def read_universe(self) -> UniverseRead:
         self.calls += 1
-        return self.points
+        return UniverseRead(points=tuple(self.points), records=tuple(self.records))
 
 
 class FailingPointReader:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def read_points(self) -> list[VectorPoint]:
+    async def read_universe(self) -> UniverseRead:
         self.calls += 1
         raise ConnectionError("qdrant unavailable")
 
@@ -50,8 +53,10 @@ class FakeTTSHTTPClient:
         return FakeTTSResponse()
 
 
-def _override_point_reader(points: list[VectorPoint]) -> FakePointReader:
-    reader = FakePointReader(points)
+def _override_point_reader(
+    points: list[VectorPoint], records: list[StoredRecord] | None = None
+) -> FakePointReader:
+    reader = FakePointReader(points, records)
     app.dependency_overrides[get_point_reader] = lambda: reader
     return reader
 
@@ -127,6 +132,77 @@ def test_universe_drops_points_the_caller_does_not_own() -> None:
         _clear_overrides()
 
 
+def _chunk(key: str, input_id: str | None, user_id: str | None = OWNER) -> StoredRecord:
+    return StoredRecord(key=key, user_id=user_id, input_id=input_id, is_centroid=False)
+
+
+def _centroid(key: str, user_id: str | None = OWNER) -> StoredRecord:
+    return StoredRecord(key=key, user_id=user_id, input_id=None, is_centroid=True)
+
+
+def test_universe_counts_memories_labeling_has_not_reached_yet() -> None:
+    """The mobile empty state: no map yet, but the user is told what is stored."""
+    _override_point_reader([], [_chunk("k1", "m1"), _chunk("k2", "m1"), _chunk("k3", "m2")])
+    client = TestClient(app)
+
+    try:
+        response = client.get("/universe")
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "points": [],
+            "edges": [],
+            "memory_count": 2,
+            "topic_count": 0,
+        }
+    finally:
+        _clear_overrides()
+
+
+def test_universe_counts_mixed_labelled_and_unlabelled_memories() -> None:
+    points = [
+        VectorPoint(id="k1", label="Alpha", user_id=OWNER),
+        VectorPoint(id="c-a", label="Alpha", is_central=True, user_id=OWNER),
+    ]
+    records = [
+        _chunk("k1", "m1"),
+        _chunk("k2", "m1"),
+        _chunk("k3", "m2"),
+        _centroid("c-a"),
+    ]
+    _override_point_reader(points, records)
+    client = TestClient(app)
+
+    try:
+        body = client.get("/universe").json()
+
+        assert [point["id"] for point in body["points"]] == ["k1", "c-a"]
+        assert (body["memory_count"], body["topic_count"]) == (2, 1)
+    finally:
+        _clear_overrides()
+
+
+def test_universe_counts_only_records_the_caller_owns() -> None:
+    """Fail closed, like the points: another user's or an unowned record is not counted."""
+    records = [
+        _chunk("mine", "m1"),
+        _chunk("theirs", "m2", user_id=OTHER_USER),
+        _chunk("unowned", "m3", user_id=None),
+        _centroid("my-topic"),
+        _centroid("their-topic", user_id=OTHER_USER),
+        _centroid("unowned-topic", user_id=None),
+    ]
+    _override_point_reader([], records)
+    client = TestClient(app)
+
+    try:
+        body = client.get("/universe").json()
+
+        assert (body["memory_count"], body["topic_count"]) == (1, 1)
+    finally:
+        _clear_overrides()
+
+
 def test_universe_is_never_cached() -> None:
     _override_point_reader([])
     client = TestClient(app)
@@ -147,7 +223,12 @@ def test_universe_endpoint_returns_empty_response_for_empty_universe() -> None:
         response = client.get("/universe")
 
         assert response.status_code == 200
-        assert response.json() == {"points": [], "edges": []}
+        assert response.json() == {
+            "points": [],
+            "edges": [],
+            "memory_count": 0,
+            "topic_count": 0,
+        }
         assert reader.calls == 1
     finally:
         _clear_overrides()

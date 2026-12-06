@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 
 from .schemas import UniverseEdge, UniversePoint, UniverseResponse  # pyright: ignore[reportMissingImports]
-from .vector_store import VectorPoint  # pyright: ignore[reportMissingImports]
+from .vector_store import StoredRecord, VectorPoint  # pyright: ignore[reportMissingImports]
 
 
-def assemble_universe_graph(points: list[VectorPoint]) -> UniverseResponse:
+def assemble_universe_graph(
+    points: list[VectorPoint], records: Iterable[StoredRecord] = ()
+) -> UniverseResponse:
     grouped_points: dict[str, list[VectorPoint]] = defaultdict(list)
     for point in points:
         grouped_points[point.label].append(point)
@@ -46,7 +49,33 @@ def assemble_universe_graph(points: list[VectorPoint]) -> UniverseResponse:
 
     edges.extend(_topic_links(points, set(central_ids)))
 
-    return UniverseResponse(points=response_points, edges=edges)
+    memory_count, topic_count = _count_memories_and_topics(records)
+
+    return UniverseResponse(
+        points=response_points,
+        edges=edges,
+        memory_count=memory_count,
+        topic_count=topic_count,
+    )
+
+
+def _count_memories_and_topics(records: Iterable[StoredRecord]) -> tuple[int, int]:
+    """Distinct memories among the chunks, and the number of topic centroids.
+
+    A memory is one `input_id`; its chunks count once. A chunk with no
+    `input_id` cannot be grouped, so it counts as a memory of its own rather
+    than vanishing. The tag keeps a chunk key from colliding with an input id.
+    """
+    memories: set[tuple[str, str]] = set()
+    topic_count = 0
+    for stored in records:
+        if stored.is_centroid:
+            topic_count += 1
+        elif stored.input_id is not None:
+            memories.add(("input", stored.input_id))
+        else:
+            memories.add(("chunk", stored.key))
+    return len(memories), topic_count
 
 
 def _topic_links(points: list[VectorPoint], central_ids: set[str]) -> list[UniverseEdge]:

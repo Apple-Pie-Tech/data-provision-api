@@ -1,5 +1,5 @@
 from app.universe import assemble_universe_graph  # pyright: ignore[reportMissingImports]
-from app.vector_store import VectorPoint  # pyright: ignore[reportMissingImports]
+from app.vector_store import StoredRecord, VectorPoint  # pyright: ignore[reportMissingImports]
 
 
 def test_assemble_universe_graph_builds_member_edges_and_no_all_to_all_centre_edges() -> None:
@@ -47,6 +47,8 @@ def test_assemble_universe_graph_builds_member_edges_and_no_all_to_all_centre_ed
             {"source_id": "alpha-member", "target_id": "alpha-central"},
             {"source_id": "beta-member", "target_id": "beta-central"},
         ],
+        "memory_count": 0,
+        "topic_count": 0,
     }
 
 
@@ -117,3 +119,67 @@ def test_a_link_must_join_two_topic_centres() -> None:
     assert assemble_universe_graph(points).model_dump()["edges"] == [
         {"source_id": "member", "target_id": "c-a"}
     ]
+
+
+def chunk(key: str, input_id: str | None) -> StoredRecord:
+    return StoredRecord(key=key, user_id="owner", input_id=input_id, is_centroid=False)
+
+
+def centroid(key: str) -> StoredRecord:
+    return StoredRecord(key=key, user_id="owner", input_id=None, is_centroid=True)
+
+
+def test_unlabelled_memories_are_counted_though_the_map_is_empty() -> None:
+    response = assemble_universe_graph([], records=[chunk("k1", "m1"), chunk("k2", "m2")])
+
+    assert response.points == []
+    assert response.edges == []
+    assert response.memory_count == 2
+    assert response.topic_count == 0
+
+
+def test_a_memory_split_into_several_chunks_counts_once() -> None:
+    points = [
+        VectorPoint(id="k1", label="A"),
+        VectorPoint(id="c-a", label="A", is_central=True),
+    ]
+    records = [
+        chunk("k1", "m1"),  # labelled
+        chunk("k2", "m1"),  # same memory, not labelled yet
+        chunk("k3", "m2"),
+        chunk("k4", "m2"),
+        chunk("k5", "m3"),
+        centroid("c-a"),
+    ]
+
+    response = assemble_universe_graph(points, records=records)
+
+    assert response.memory_count == 3
+    assert response.topic_count == 1
+    assert [point.id for point in response.points] == ["k1", "c-a"]
+
+
+def test_centroids_count_as_topics_and_never_as_memories() -> None:
+    response = assemble_universe_graph([], records=[centroid("c-a"), centroid("c-b")])
+
+    assert response.memory_count == 0
+    assert response.topic_count == 2
+
+
+def test_each_chunk_without_an_input_id_counts_as_its_own_memory() -> None:
+    """No input_id means the chunk cannot be grouped, so it is not dropped either."""
+    records = [chunk("k1", None), chunk("k2", None), chunk("k3", "m1")]
+
+    assert assemble_universe_graph([], records=records).memory_count == 3
+
+
+def test_a_chunk_key_cannot_collide_with_an_input_id() -> None:
+    records = [chunk("same", None), chunk("other", "same")]
+
+    assert assemble_universe_graph([], records=records).memory_count == 2
+
+
+def test_no_records_count_as_zero() -> None:
+    response = assemble_universe_graph([])
+
+    assert (response.memory_count, response.topic_count) == (0, 0)

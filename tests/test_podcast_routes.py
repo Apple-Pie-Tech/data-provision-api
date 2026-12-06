@@ -22,7 +22,7 @@ from app.podcast_generation import (  # pyright: ignore[reportMissingImports]
 from app.podcast_schemas import PodcastDetail, PodcastScript, PodcastScriptLine
 from app.url_signing import S3PresignedUrlSigner  # pyright: ignore[reportMissingImports]
 from app.universe import assemble_universe_graph  # pyright: ignore[reportMissingImports]
-from app.vector_store import VectorPoint  # pyright: ignore[reportMissingImports]
+from app.vector_store import UniverseRead, VectorPoint  # pyright: ignore[reportMissingImports]
 from tests.conftest import OTHER_USER, OWNER
 
 
@@ -31,12 +31,12 @@ class FakePointReader:
         self.points_by_label = points_by_label
         self.calls: list[str] = []
 
-    async def read_points(self) -> list[VectorPoint]:
+    async def read_universe(self) -> UniverseRead:
         self.calls.append("__all__")
         points: list[VectorPoint] = []
         for label_points in self.points_by_label.values():
             points.extend(label_points)
-        return points
+        return UniverseRead(points=tuple(points))
 
     async def read_points_for_label(self, label: str | None) -> list[VectorPoint]:
         normalized_label = "" if label is None else label

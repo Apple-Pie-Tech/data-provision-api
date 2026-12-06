@@ -26,6 +26,7 @@ import pytest
 from app.vector_store import (  # pyright: ignore[reportMissingImports]
     MAX_VECTORS_PER_LIST,
     S3VectorsPointReader,
+    StoredRecord,
     VectorPoint,
 )
 
@@ -42,11 +43,12 @@ def ingested_chunk_metadata(
     text: str = "a memory",
     user_id: str = OWNER,
     audio_url: str | None = None,
+    input_id: str = "input-1",
 ) -> dict[str, Any]:
     """Exactly what data-ingestion writes, before labeling has ever run."""
 
     metadata: dict[str, Any] = {
-        "input_id": "input-1",
+        "input_id": input_id,
         "user_id": user_id,
         "timestamp": "2026-01-01T00:00:00Z",
         "chunk_index": 0,
@@ -426,3 +428,69 @@ async def test_reader_ignores_related_keys_that_are_not_a_list_of_strings() -> N
     points = await reader.read_points()
 
     assert [(p.id, p.related_keys) for p in points] == [("c-1", ()), ("c-2", ("c-1",))]
+
+
+@pytest.mark.asyncio
+async def test_read_universe_keeps_every_owned_record_including_unlabelled_ones() -> None:
+    """The counts need the chunks labeling has not reached yet; the points do not."""
+    reader, client = make_reader(
+        [
+            [
+                record("raw-1", ingested_chunk_metadata(input_id="memory-a")),
+                record("labelled-1", labelled_chunk_metadata("Kitchen", input_id="memory-b")),
+            ],
+            [record("c-1", centroid_metadata("Kitchen"))],
+        ]
+    )
+
+    universe = await reader.read_universe()
+
+    assert [point.id for point in universe.points] == ["labelled-1", "c-1"]
+    assert universe.records == (
+        StoredRecord(key="raw-1", user_id=OWNER, input_id="memory-a", is_centroid=False),
+        StoredRecord(key="labelled-1", user_id=OWNER, input_id="memory-b", is_centroid=False),
+        StoredRecord(key="c-1", user_id=OWNER, input_id=None, is_centroid=True),
+    )
+    # One pass: the records come from the same listing as the points.
+    assert len(client.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_read_universe_drops_records_the_caller_does_not_own() -> None:
+    reader, _ = make_reader(
+        [
+            [
+                record("mine", ingested_chunk_metadata()),
+                record("theirs", ingested_chunk_metadata(user_id=OTHER_USER)),
+                record("unowned-centroid", centroid_metadata("Kitchen", user_id=None)),
+                record("no-metadata", None),
+                {"metadata": ingested_chunk_metadata()},
+            ]
+        ]
+    )
+
+    universe = await reader.read_universe()
+
+    assert [stored.key for stored in universe.records] == ["mine"]
+
+
+@pytest.mark.asyncio
+async def test_read_universe_normalises_a_blank_input_id_to_none() -> None:
+    metadata = {**ingested_chunk_metadata(), "input_id": "   "}
+    missing = ingested_chunk_metadata()
+    del missing["input_id"]
+    reader, _ = make_reader([[record("blank", metadata), record("missing", missing)]])
+
+    universe = await reader.read_universe()
+
+    assert [stored.input_id for stored in universe.records] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_read_universe_for_a_user_with_no_index_is_empty() -> None:
+    reader, _ = make_reader([], error=FakeClientError("NotFoundException"))
+
+    universe = await reader.read_universe()
+
+    assert universe.points == ()
+    assert universe.records == ()

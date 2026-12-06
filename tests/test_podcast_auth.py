@@ -24,6 +24,7 @@ from app.main import (
     get_settings,
 )
 from app.podcast_schemas import PodcastDetail
+from app.vector_store import UniverseRead  # pyright: ignore[reportMissingImports]
 
 API_KEY = "test-provision-key"
 
@@ -52,8 +53,8 @@ class FakeRepository:
 
 
 class FakePointReader:
-    async def read_points(self) -> list[object]:
-        return []
+    async def read_universe(self) -> UniverseRead:
+        return UniverseRead()
 
 
 @pytest.fixture

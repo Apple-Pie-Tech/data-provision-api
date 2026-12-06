@@ -1,6 +1,6 @@
 import logging
 import secrets
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -49,6 +49,7 @@ from app.url_signing import (  # pyright: ignore[reportMissingImports]
 )
 from app.vector_store import (  # pyright: ignore[reportMissingImports]
     S3VectorsPointReader,
+    StoredRecord,
     VectorPoint,
 )
 
@@ -382,14 +383,16 @@ async def run_podcast_generation_from_settings(
             repository.close()
 
 
-def _owned(points: list[VectorPoint], identity: Identity) -> list[VectorPoint]:
-    """Fail closed: keep only points stamped with the caller's user id.
+def _owned[RecordT: (VectorPoint, StoredRecord)](
+    items: Iterable[RecordT], identity: Identity
+) -> list[RecordT]:
+    """Fail closed: keep only points or records stamped with the caller's user id.
 
     The reader already reads only the caller's index and filters the same way;
     this second check is cheap, and it is what stands between a bug in either
-    and another user's audio links.
+    and another user's audio links -- or another user's memory count.
     """
-    return [point for point in points if point.user_id == identity.user_id]
+    return [item for item in items if item.user_id == identity.user_id]
 
 
 def _not_found() -> HTTPException:
@@ -407,7 +410,7 @@ async def get_universe(
 ) -> UniverseResponse:
     response.headers.update(NO_STORE_HEADERS)
     try:
-        points = await point_reader.read_points()
+        universe = await point_reader.read_universe()
     except Exception as exc:
         # The 503 body is deliberately opaque to the caller, so without this the
         # cause is lost entirely: an empty or failing /universe was bug E7 and
@@ -418,7 +421,10 @@ async def get_universe(
             status_code=503, detail="vector store unavailable", headers=NO_STORE_HEADERS
         ) from exc
     # Signed only after the ownership filter: a presigned URL is the secret.
-    return sign_universe_audio_urls(assemble_universe_graph(_owned(points, identity)), signer)
+    graph = assemble_universe_graph(
+        _owned(universe.points, identity), _owned(universe.records, identity)
+    )
+    return sign_universe_audio_urls(graph, signer)
 
 
 @app.post(

@@ -36,6 +36,7 @@ from app.main import (
 )
 from app.podcast_schemas import PodcastDetail
 from app.supabase_jwt import SupabaseJwtVerifier
+from app.vector_store import UniverseRead  # pyright: ignore[reportMissingImports]
 
 SUPABASE_URL = "https://project.supabase.co"
 ISSUER = f"{SUPABASE_URL}/auth/v1"
@@ -67,8 +68,8 @@ class FakeRepository:
 
 
 class FakePointReader:
-    async def read_points(self) -> list[object]:
-        return []
+    async def read_universe(self) -> UniverseRead:
+        return UniverseRead()
 
 
 class _FakeResponse:
