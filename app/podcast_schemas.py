@@ -9,7 +9,8 @@ PodcastStatus = Literal["pending", "running", "completed", "failed"]
 class PodcastCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    # A topic name. Capped because it goes into the paid script and cover prompts.
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
 
 class PodcastScriptLine(BaseModel):

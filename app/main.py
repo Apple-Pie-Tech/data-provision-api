@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import secrets
 from collections.abc import Iterable, Iterator
@@ -41,6 +42,12 @@ from app.supabase_jwt import (  # pyright: ignore[reportMissingImports]
     SupabaseJwtVerifier,
 )
 from app.universe import assemble_universe_graph  # pyright: ignore[reportMissingImports]
+from app.usage_quota import (  # pyright: ignore[reportMissingImports]
+    QuotaExceededError,
+    QuotaUnavailableError,
+    UsageQuota,
+    parse_tiers,
+)
 from app.user_index import index_name  # pyright: ignore[reportMissingImports]
 from app.url_signing import (  # pyright: ignore[reportMissingImports]
     S3PresignedUrlSigner,
@@ -208,6 +215,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "requests, and each one spends Bedrock and Polly budget"
         )
 
+    if not resolved_settings.usage_table:
+        logger.warning("USAGE_TABLE is not set; POST /podcasts applies no per-user quota")
+
     if not _configured_supabase_url(resolved_settings):
         # Worth its own line: with SUPABASE_URL unset the API key above is the
         # only gate, and it is public by construction -- the UI ships it in its
@@ -327,6 +337,38 @@ def get_podcast_generation_dependencies() -> PodcastGenerationDependencies | Non
     return None
 
 
+def get_usage_quota(settings: Settings = Depends(get_settings)) -> UsageQuota | None:
+    """None when USAGE_TABLE is unset (local runs): nothing is metered."""
+    if not settings.usage_table:
+        return None
+    return _cached_usage_quota(settings.usage_table, settings.usage_tiers, settings.aws_region)
+
+
+@lru_cache(maxsize=1)
+def _cached_usage_quota(table: str, tiers: str, region: str) -> UsageQuota:
+    return UsageQuota(
+        table=table,
+        tiers=parse_tiers(tiers),
+        client=boto3.client("dynamodb", region_name=region),
+    )
+
+
+async def _charge_podcast_quota(quota: UsageQuota | None, user_id: str) -> None:
+    """Count this podcast against the caller's quota, or refuse it (ADR-0014)."""
+    if quota is None:
+        return
+    try:
+        await asyncio.to_thread(quota.consume, user_id, {"podcasts": 1})
+    except QuotaExceededError as exc:
+        logger.warning("refused POST /podcasts for user %s: %s", user_id, exc.code)
+        raise HTTPException(status_code=429, detail=exc.code, headers=NO_STORE_HEADERS) from exc
+    except QuotaUnavailableError as exc:
+        logger.exception("could not check the usage quota")
+        raise HTTPException(
+            status_code=503, detail="quota_unavailable", headers=NO_STORE_HEADERS
+        ) from exc
+
+
 def get_url_signer(settings: Settings = Depends(get_settings)) -> S3PresignedUrlSigner:
     return S3PresignedUrlSigner(
         region=settings.aws_region,
@@ -443,8 +485,11 @@ async def create_podcast(
     repository: PodcastRepository = Depends(get_podcast_repository),
     generation: PodcastGenerationDependencies | None = Depends(get_podcast_generation_dependencies),
     settings: Settings = Depends(get_settings),
+    quota: UsageQuota | None = Depends(get_usage_quota),
 ) -> PodcastDetail:
     response.headers.update(NO_STORE_HEADERS)
+    # Here rather than as a route dependency, so an invalid body costs no quota.
+    await _charge_podcast_quota(quota, identity.user_id)
     podcast = repository.create(payload.label, user_id=identity.user_id)
     if generation is None:
         background_tasks.add_task(
@@ -506,6 +551,7 @@ __all__ = [
     "get_podcast_generation_dependencies",
     "get_podcast_repository",
     "get_settings",
+    "get_usage_quota",
     "require_identity",
     "record_bootstrap_failure",
     "run_podcast_generation",
