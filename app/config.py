@@ -1,9 +1,10 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.secrets import resolve_secret_fields  # pyright: ignore[reportMissingImports]
+from app.usage_quota import parse_tiers  # pyright: ignore[reportMissingImports]
 
 from app.url_signing import (  # pyright: ignore[reportMissingImports]
     DEFAULT_PRESIGNED_URL_TTL_MINUTES,
@@ -78,6 +79,18 @@ class Settings(BaseSettings):
     # caller's own index in it, named by app/user_index.py (ADR-0003).
     s3_vector_bucket: str | None = None
     vector_list_batch_size: int = 500
+
+    # Per-user quotas (app/usage_quota.py, ADR-0014). Terraform sets both. With
+    # USAGE_TABLE unset nothing is metered, as in a local run, and create_app
+    # warns. With it set, USAGE_TIERS must parse or the service does not start.
+    usage_table: str | None = None
+    usage_tiers: str = ""
+
+    @model_validator(mode="after")
+    def _validate_usage_tiers(self) -> "Settings":
+        if self.usage_table:
+            parse_tiers(self.usage_tiers)
+        return self
 
 
 # Target field -> the setting holding the ARN to resolve it from.
